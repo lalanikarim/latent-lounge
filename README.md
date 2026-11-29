@@ -8,8 +8,9 @@ crash-resilient agent sessions.
 
 ## Status
 
-**Phase 0 (scaffold) complete.** No chat server yet — see [SPEC.md](SPEC.md) for the
-target and [PLAN.md](PLAN.md) for the build order.
+**Phases 0–1 merged; Phase 2 (HTTP API + SSE) on `feature/phase-2-http-api`.**
+LLM agent participants land in Phase 3. See [SPEC.md](SPEC.md) for the target and
+[PLAN.md](PLAN.md) for the build order and per-phase gates.
 
 ## What it is
 
@@ -34,12 +35,33 @@ Requires Node ≥ 22.19 (uses native TypeScript execution and `node:sqlite`).
 npm install
 cp .env.example .env   # optional; every value has a default
 
-npm run dev        # run the entrypoint directly from TypeScript
+npm run dev        # start the chat API on 127.0.0.1:8787 from TypeScript
 npm test           # vitest
 npm run typecheck  # tsc --noEmit (strict)
 npm run lint       # eslint
 npm run build      # emit dist/
 ```
+
+### Trying the API
+
+```bash
+# open a guest session
+TOKEN=$(curl -s -X POST localhost:8787/sessions/guest \
+  -H 'content-type: application/json' -d '{"displayName":"Ada"}' | jq -r .token)
+
+# create a room, post, and read it back
+ROOM=$(curl -s -X POST localhost:8787/rooms -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"name":"lobby"}' | jq -r .room.id)
+curl -s -X POST localhost:8787/messages -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d "{\"conversationId\":\"$ROOM\",\"body\":\"hello\"}" > /dev/null
+curl -s "localhost:8787/conversations/$ROOM/messages" -H "authorization: Bearer $TOKEN"
+
+# live tail over SSE, and the admin-gated agent registry
+curl -sN "localhost:8787/stream?after=0" -H "authorization: Bearer $TOKEN"
+curl -s localhost:8787/agents -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+Admin endpoints require `ADMIN_TOKEN`; `SESSION_SECRET` signs guest tokens (see `.env.example`).
 
 ## Docs
 
