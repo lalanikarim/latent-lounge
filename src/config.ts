@@ -8,6 +8,11 @@ const EnvSchema = z.object({
   /** Directory for the SQLite database and durable agent state. */
   DATA_DIR: z.string().min(1).default("./data"),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
+  /**
+   * Exchanges kept verbatim in an agent's per-room scratchpad before older ones distill into the
+   * summary and long-term memory. Lower means more model calls for memory maintenance.
+   */
+  MEMORY_MAX_ENTRIES: z.coerce.number().int().min(1).optional(),
   /** Shared secret for admin endpoints; required in production. */
   ADMIN_TOKEN: z.string().min(16).optional(),
   /**

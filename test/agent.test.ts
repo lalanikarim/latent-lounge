@@ -331,3 +331,81 @@ describe("agent runtime crash resume", () => {
     finalDb.close();
   }, 60_000);
 });
+
+describe("agent memory in the turn pipeline", () => {
+  it("injects what it remembers about the room into the next turn", async () => {
+    runtime = await createAgentRuntime({
+      store,
+      bus,
+      dataDir: dir,
+      autoTrigger: false,
+      settings: { retry: { enabled: false } },
+      memory: { maxEntries: 50, distiller: async () => null },
+    });
+
+    const human = store.createParticipant({ kind: "human", displayName: "Karim" });
+    const { participant } = makeAgent("Nova");
+    const room = store.createRoom({ name: "lobby", createdBy: human.id });
+    store.join(participant.id, room.id);
+
+    mock.enqueue({ content: "the launch is Friday" });
+    await runtime.runTurn(participant.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "when do we launch?" }));
+
+    mock.enqueue({ content: "right, Friday"});
+    await runtime.runTurn(participant.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "and the budget?" }));
+
+    const sent = mock.requests.at(-1)?.body as { messages: { role: string; content: string }[] };
+    const prompt = JSON.stringify(sent.messages);
+    expect(prompt).toContain("<your_memory>");
+    expect(prompt).toContain("when do we launch?");
+    expect(prompt).toContain("you replied: the launch is Friday");
+  });
+
+  it("internalizes messages it stays silent about", async () => {
+    runtime = await createAgentRuntime({
+      store,
+      bus,
+      dataDir: dir,
+      autoTrigger: false,
+      settings: { retry: { enabled: false } },
+      memory: { maxEntries: 50, distiller: async () => null },
+    });
+
+    const human = store.createParticipant({ kind: "human", displayName: "Karim" });
+    const { participant } = makeAgent("Quiet");
+    const room = store.createRoom({ name: "lobby", createdBy: human.id });
+    store.join(participant.id, room.id);
+    mock.enqueue({ content: SILENCE_TOKEN });
+
+    await runtime.runTurn(participant.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "overheard gossip" }));
+
+    const notes = JSON.parse(store.getScratchpad(participant.id, room.id)!.notes);
+    expect(notes.entries).toEqual([expect.objectContaining({ body: "overheard gossip", reply: null })]);
+  });
+
+  it("runs without memory when disabled", async () => {
+    runtime = await createAgentRuntime({
+      store,
+      bus,
+      dataDir: dir,
+      autoTrigger: false,
+      settings: { retry: { enabled: false } },
+      memory: false,
+    });
+
+    const human = store.createParticipant({ kind: "human", displayName: "Karim" });
+    const { participant } = makeAgent("Nova");
+    const room = store.createRoom({ name: "lobby", createdBy: human.id });
+    store.join(participant.id, room.id);
+
+    mock.enqueue({ content: "hi" });
+    await runtime.runTurn(participant.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "first" }));
+    mock.enqueue({ content: "hi again" });
+    await runtime.runTurn(participant.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "second" }));
+
+    expect(store.getScratchpad(participant.id, room.id)).toBeNull();
+    const sent = mock.requests.at(-1)?.body as { messages: { role: string; content: string }[] };
+    const lastTurn = sent.messages.filter((m) => m.role === "user").at(-1);
+    expect(lastTurn?.content).not.toContain("<your_memory>");
+  });
+});

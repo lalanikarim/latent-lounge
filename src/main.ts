@@ -30,7 +30,12 @@ if (config.SESSION_SECRET === undefined) {
 
 // Agents answer messages published on the same bus the SSE stream reads from, and recover turns
 // left in flight by a previous process.
-const runtime = await createAgentRuntime({ store, bus, dataDir: path.join(config.DATA_DIR, "agents") });
+const runtime = await createAgentRuntime({
+  store,
+  bus,
+  dataDir: path.join(config.DATA_DIR, "agents"),
+  memory: config.MEMORY_MAX_ENTRIES === undefined ? {} : { maxEntries: config.MEMORY_MAX_ENTRIES },
+});
 
 const app = createApp({ store, bus, tokens: new SessionTokens(sessionSecret), config, adminParticipantId });
 
