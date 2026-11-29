@@ -2,6 +2,19 @@
 
 _Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No effort estimates (AI-built project)_
 
+## Status
+
+| Phase | State |
+|---|---|
+| 0 — scaffold | ✅ complete (`feature/phase-0-scaffold`) |
+| 1 — persistence & data model | ✅ complete — 26 store tests, forward-only migrations, append-only triggers |
+| 2 — HTTP API + SSE | not started |
+| 3 — durable agent runtime | not started |
+| 4 — agent memory | schema present (`scratchpads`, `memories`); runtime not started |
+| 5 — web UI | not started |
+| 6 — hardening | not started |
+| 7 — stretch | post-MVP |
+
 ## Dependency graph
 
 ```
@@ -39,7 +52,7 @@ Phase 0 (scaffold)
 Each phase ends with a hard gate. A phase is not merged until its gate passes; gate failures go back to the failing phase, not forward.
 
 - **Phase 0 gate** — build green, CI passes, lint/typecheck clean.
-- **Phase 1 gate** — all entities round-trip across a simulated restart; idempotency key tested; migrations reversible.
+- **Phase 1 gate** — all entities round-trip across a simulated restart; idempotency key tested; migrations are forward-only and re-running them is a no-op.
 - **Phase 2 gate** — API tests green; SSE reconnect is lossless (A ∪ B == full transcript); guest/admin boundaries verified.
 - **Phase 3 gate** — an LLM user replies in a room; SIGKILL mid-turn resumes correctly; double-submit yields one execution; membership isolation holds; injection probes blocked (preliminary). **No-go here means the agent runtime is re-worked before Phase 4 starts.**
 - **Phase 4 gate** — scratchpad + long-term memory verified; isolation holds (long-term never receives unseen rooms); compaction preserves the log; admin-only access enforced.

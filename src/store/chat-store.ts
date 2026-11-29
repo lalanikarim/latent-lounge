@@ -1,0 +1,505 @@
+// Typed access to the chat domain. Every row leaves through a Zod schema, every write goes
+// through here — no ad-hoc SQL elsewhere in the codebase.
+import type { StoreDatabase } from "./db.ts";
+import {
+  AgentConfig,
+  MemoryDocument,
+  Message,
+  Participant,
+  Scratchpad,
+  type AgentPatch,
+  Conversation,
+  NewAgentInput,
+  type ParticipantKind,
+  type StoredAgentInput,
+  type TrustLevel,
+} from "./entities.ts";
+// Schemas are values; the `type` specifiers above are their inferred types.
+import { dmKeyFor, newId } from "./ids.ts";
+
+type Row = Record<string, unknown>;
+
+/** Thrown for any rejected store operation (unknown id, duplicate DM pair, non-member post). */
+export class StoreError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+    this.name = "StoreError";
+  }
+}
+
+const text = (value: unknown): string => String(value);
+const strOrNull = (value: unknown): string | null => (value === null || value === undefined ? null : String(value));
+const bool = (value: unknown): boolean => Number(value) === 1;
+const numOrNull = (value: unknown): number | null =>
+  value === null || value === undefined ? null : Number(value);
+const nowIso = (): string => new Date().toISOString();
+
+function participantFrom(row: Row): Participant {
+  return Participant.parse({
+    id: text(row.id),
+    kind: text(row.kind),
+    displayName: text(row.display_name),
+    avatarUrl: strOrNull(row.avatar_url),
+    isAdmin: bool(row.is_admin),
+    trust: text(row.trust),
+    createdAt: text(row.created_at),
+  });
+}
+
+function conversationFrom(row: Row): Conversation {
+  return Conversation.parse({
+    id: text(row.id),
+    kind: text(row.kind),
+    name: strOrNull(row.name),
+    createdBy: strOrNull(row.created_by),
+    createdAt: text(row.created_at),
+    dmKey: strOrNull(row.dm_key),
+  });
+}
+
+function messageFrom(row: Row): Message {
+  return Message.parse({
+    id: Number(row.id),
+    conversationId: text(row.conversation_id),
+    authorId: strOrNull(row.author_id),
+    authorKind: text(row.author_kind),
+    authorName: text(row.author_name),
+    body: text(row.body),
+    replyTo: numOrNull(row.reply_to),
+    createdAt: text(row.created_at),
+  });
+}
+
+function agentFrom(row: Row): AgentConfig {
+  return AgentConfig.parse({
+    participantId: text(row.participant_id),
+    persona: text(row.persona),
+    baseUrl: text(row.base_url),
+    modelId: text(row.model_id),
+    apiKeyRef: strOrNull(row.api_key_ref),
+    temperature: numOrNull(row.temperature),
+    maxOutputTokens: numOrNull(row.max_output_tokens),
+    toolPolicy: JSON.parse(strOrNull(row.tool_policy) ?? "[]") as string[],
+    enabled: bool(row.enabled),
+    createdAt: text(row.created_at),
+    updatedAt: text(row.updated_at),
+  });
+}
+
+export class ChatStore {
+  private readonly db: StoreDatabase;
+
+  constructor(db: StoreDatabase) {
+    this.db = db;
+  }
+
+  // ---- participants ----------------------------------------------------------
+
+  createParticipant(input: {
+    kind: ParticipantKind;
+    displayName: string;
+    avatarUrl?: string;
+    isAdmin?: boolean;
+    trust?: TrustLevel;
+  }): Participant {
+    const participant = Participant.parse({
+      id: newId("p"),
+      kind: input.kind,
+      displayName: input.displayName,
+      avatarUrl: input.avatarUrl ?? null,
+      isAdmin: input.isAdmin ?? false,
+      trust: input.trust ?? (input.kind === "guest" ? "low" : "normal"),
+      createdAt: nowIso(),
+    });
+    this.db
+      .prepare(
+        `INSERT INTO participants (id, kind, display_name, avatar_url, is_admin, trust, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        participant.id,
+        participant.kind,
+        participant.displayName,
+        participant.avatarUrl,
+        participant.isAdmin ? 1 : 0,
+        participant.trust,
+        participant.createdAt,
+      );
+    return participant;
+  }
+
+  getParticipant(id: string): Participant | null {
+    const row = this.db.prepare("SELECT * FROM participants WHERE id = ?").get(id) as Row | undefined;
+    return row ? participantFrom(row) : null;
+  }
+
+  listParticipants(): Participant[] {
+    return (this.db.prepare("SELECT * FROM participants ORDER BY created_at, id").all() as Row[]).map(
+      participantFrom,
+    );
+  }
+
+  setParticipantAdmin(id: string, isAdmin: boolean): void {
+    const result = this.db
+      .prepare("UPDATE participants SET is_admin = ? WHERE id = ?")
+      .run(isAdmin ? 1 : 0, id);
+    if (result.changes === 0) throw new StoreError("not_found", `no participant ${id}`);
+  }
+
+  deleteParticipant(id: string): void {
+    const result = this.db.prepare("DELETE FROM participants WHERE id = ?").run(id);
+    if (result.changes === 0) throw new StoreError("not_found", `no participant ${id}`);
+  }
+
+  // ---- conversations ---------------------------------------------------------
+
+  createRoom(input: { name: string; createdBy?: string }): Conversation {
+    const conversation: Conversation = {
+      id: newId("c"),
+      kind: "room",
+      name: input.name,
+      createdBy: input.createdBy ?? null,
+      createdAt: nowIso(),
+      dmKey: null,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO conversations (id, kind, name, created_by, created_at, dm_key)
+         VALUES (?, 'room', ?, ?, ?, NULL)`,
+      )
+      .run(conversation.id, conversation.name, conversation.createdBy, conversation.createdAt);
+    if (input.createdBy) this.join(input.createdBy, conversation.id);
+    return conversation;
+  }
+
+  /** Idempotent: the same participant pair always resolves to the same DM. */
+  getOrCreateDm(a: string, b: string): Conversation {
+    if (a === b) throw new StoreError("invalid", "a DM needs two distinct participants");
+    const key = dmKeyFor(a, b);
+    const existing = this.db
+      .prepare("SELECT * FROM conversations WHERE dm_key = ?")
+      .get(key) as Row | undefined;
+    if (existing) return conversationFrom(existing);
+
+    const conversation: Conversation = {
+      id: newId("c"),
+      kind: "dm",
+      name: null,
+      createdBy: null,
+      createdAt: nowIso(),
+      dmKey: key,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO conversations (id, kind, name, created_by, created_at, dm_key)
+         VALUES (?, 'dm', NULL, NULL, ?, ?)`,
+      )
+      .run(conversation.id, conversation.createdAt, key);
+    this.join(a, conversation.id);
+    this.join(b, conversation.id);
+    return conversation;
+  }
+
+  getConversation(id: string): Conversation | null {
+    const row = this.db.prepare("SELECT * FROM conversations WHERE id = ?").get(id) as Row | undefined;
+    return row ? conversationFrom(row) : null;
+  }
+
+  listRooms(): Conversation[] {
+    return (
+      this.db.prepare("SELECT * FROM conversations WHERE kind = 'room' ORDER BY created_at, id").all() as Row[]
+    ).map(conversationFrom);
+  }
+
+  listConversationsFor(participantId: string): Conversation[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT c.* FROM conversations c
+           JOIN membership m ON m.conversation_id = c.id
+           WHERE m.participant_id = ?
+           ORDER BY c.kind, c.created_at, c.id`,
+        )
+        .all(participantId) as Row[]
+    ).map(conversationFrom);
+  }
+
+  join(participantId: string, conversationId: string): void {
+    this.db
+      .prepare("INSERT OR IGNORE INTO membership (conversation_id, participant_id, joined_at) VALUES (?, ?, ?)")
+      .run(conversationId, participantId, nowIso());
+  }
+
+  leave(participantId: string, conversationId: string): void {
+    this.db
+      .prepare("DELETE FROM membership WHERE conversation_id = ? AND participant_id = ?")
+      .run(conversationId, participantId);
+  }
+
+  isMember(participantId: string, conversationId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM membership WHERE conversation_id = ? AND participant_id = ?")
+      .get(conversationId, participantId) as Row | undefined;
+    return row !== undefined;
+  }
+
+  membersOf(conversationId: string): Participant[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT p.* FROM participants p
+           JOIN membership m ON m.participant_id = p.id
+           WHERE m.conversation_id = ?
+           ORDER BY m.joined_at, p.id`,
+        )
+        .all(conversationId) as Row[]
+    ).map(participantFrom);
+  }
+
+  // ---- messages --------------------------------------------------------------
+
+  /** Append a message. The author is snapshotted; posting requires membership. */
+  postMessage(input: {
+    conversationId: string;
+    authorId: string;
+    body: string;
+    replyTo?: number | null;
+  }): Message {
+    const author = this.getParticipant(input.authorId);
+    if (!author) throw new StoreError("not_found", `no participant ${input.authorId}`);
+    if (!this.isMember(input.authorId, input.conversationId)) {
+      throw new StoreError("forbidden", `${input.authorId} is not a member of ${input.conversationId}`);
+    }
+    const created = this.db
+      .prepare(
+        `INSERT INTO messages (conversation_id, author_id, author_kind, author_name, body, reply_to, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.conversationId,
+        author.id,
+        author.kind,
+        author.displayName,
+        input.body,
+        input.replyTo ?? null,
+        nowIso(),
+      );
+    const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(Number(created.lastInsertRowid)) as Row;
+    return messageFrom(row);
+  }
+
+  /** Messages in one conversation with `id > after`, oldest first. */
+  listMessages(conversationId: string, options: { after?: number; limit?: number } = {}): Message[] {
+    const limit = Math.min(options.limit ?? 100, 500);
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM messages WHERE conversation_id = ? AND id > ? ORDER BY id ASC LIMIT ?`,
+        )
+        .all(conversationId, options.after ?? 0, limit) as Row[]
+    ).map(messageFrom);
+  }
+
+  /** Global log with `id > after`; the SSE catch-up read (SPEC §4). */
+  listMessagesSince(after: number, limit = 200): Message[] {
+    return (
+      this.db
+        .prepare("SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?")
+        .all(after, Math.min(limit, 1000)) as Row[]
+    ).map(messageFrom);
+  }
+
+  latestMessageId(): number {
+    const row = this.db.prepare("SELECT MAX(id) AS id FROM messages").get() as Row | undefined;
+    return numOrNull(row?.id) ?? 0;
+  }
+
+  // ---- exactly-once intake ---------------------------------------------------
+
+  /** Record an external request id. Returns `duplicate: true` when it was already seen. */
+  recordSubmission(requestId: string, conversationId: string, messageId: number | null): { duplicate: boolean } {
+    const result = this.db
+      .prepare("INSERT OR IGNORE INTO submissions (request_id, conversation_id, message_id, created_at) VALUES (?, ?, ?, ?)")
+      .run(requestId, conversationId, messageId, nowIso());
+    return { duplicate: result.changes === 0 };
+  }
+
+  // ---- agents ----------------------------------------------------------------
+
+  /** Creates the LLM participant and its agent configuration in one transaction. */
+  createAgent(input: NewAgentInput): { participant: Participant; agent: AgentConfig } {
+    // Validate at the store boundary so defaults (persona, toolPolicy, enabled) are always present.
+    const data = NewAgentInput.parse(input) satisfies StoredAgentInput;
+    const timestamp = nowIso();
+    const participantId = newId("p");
+    this.db.exec("BEGIN");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO participants (id, kind, display_name, avatar_url, is_admin, trust, created_at)
+           VALUES (?, 'llm', ?, ?, 0, 'normal', ?)`,
+        )
+        .run(participantId, data.displayName, data.avatarUrl ?? null, timestamp);
+      this.db
+        .prepare(
+          `INSERT INTO agents (participant_id, persona, base_url, model_id, api_key_ref, temperature,
+                               max_output_tokens, tool_policy, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          participantId,
+          data.persona,
+          data.baseUrl,
+          data.modelId,
+          data.apiKeyRef ?? null,
+          data.temperature ?? null,
+          data.maxOutputTokens ?? null,
+          JSON.stringify(data.toolPolicy),
+          data.enabled ? 1 : 0,
+          timestamp,
+          timestamp,
+        );
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    const participant = this.getParticipant(participantId);
+    const agent = this.getAgent(participantId);
+    if (!participant || !agent) throw new StoreError("internal", "agent creation did not persist");
+    return { participant, agent };
+  }
+
+  getAgent(participantId: string): AgentConfig | null {
+    const row = this.db.prepare("SELECT * FROM agents WHERE participant_id = ?").get(participantId) as
+      | Row
+      | undefined;
+    return row ? agentFrom(row) : null;
+  }
+
+  listAgents(): AgentConfig[] {
+    return (this.db.prepare("SELECT * FROM agents ORDER BY created_at, participant_id").all() as Row[]).map(
+      agentFrom,
+    );
+  }
+
+  updateAgent(participantId: string, patch: AgentPatch): AgentConfig {
+    const existing = this.getAgent(participantId);
+    if (!existing) throw new StoreError("not_found", `no agent ${participantId}`);
+    const timestamp = nowIso();
+
+    this.db.exec("BEGIN");
+    try {
+      if (patch.displayName !== undefined || patch.avatarUrl !== undefined) {
+        const current = this.getParticipant(participantId);
+        if (!current) throw new StoreError("not_found", `no participant ${participantId}`);
+        this.db
+          .prepare("UPDATE participants SET display_name = ?, avatar_url = ? WHERE id = ?")
+          .run(
+            patch.displayName ?? current.displayName,
+            patch.avatarUrl === undefined ? current.avatarUrl : patch.avatarUrl,
+            participantId,
+          );
+      }
+      this.db
+        .prepare(
+          `UPDATE agents SET persona = ?, base_url = ?, model_id = ?, api_key_ref = ?, temperature = ?,
+                             max_output_tokens = ?, tool_policy = ?, enabled = ?, updated_at = ?
+           WHERE participant_id = ?`,
+        )
+        .run(
+          patch.persona ?? existing.persona,
+          patch.baseUrl ?? existing.baseUrl,
+          patch.modelId ?? existing.modelId,
+          patch.apiKeyRef === undefined ? existing.apiKeyRef : patch.apiKeyRef,
+          patch.temperature === undefined ? existing.temperature : patch.temperature,
+          patch.maxOutputTokens === undefined ? existing.maxOutputTokens : patch.maxOutputTokens,
+          JSON.stringify(patch.toolPolicy ?? existing.toolPolicy),
+          patch.enabled === undefined ? (existing.enabled ? 1 : 0) : patch.enabled ? 1 : 0,
+          timestamp,
+          participantId,
+        );
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    const updated = this.getAgent(participantId);
+    if (!updated) throw new StoreError("internal", "agent update did not persist");
+    return updated;
+  }
+
+  deleteAgent(participantId: string): void {
+    // Deleting the participant cascades to agents, membership, scratchpads and memory.
+    this.deleteParticipant(participantId);
+  }
+
+  // ---- memory (admin-only visibility is enforced at the API layer) -----------
+
+  getScratchpad(agentId: string, conversationId: string): Scratchpad | null {
+    const row = this.db
+      .prepare("SELECT * FROM scratchpads WHERE agent_id = ? AND conversation_id = ?")
+      .get(agentId, conversationId) as Row | undefined;
+    return row
+      ? Scratchpad.parse({
+          agentId: text(row.agent_id),
+          conversationId: text(row.conversation_id),
+          notes: text(row.notes),
+          updatedAt: text(row.updated_at),
+        })
+      : null;
+  }
+
+  listScratchpads(agentId: string): Scratchpad[] {
+    return (
+      this.db.prepare("SELECT * FROM scratchpads WHERE agent_id = ? ORDER BY conversation_id").all(agentId) as Row[]
+    ).map((row) =>
+      Scratchpad.parse({
+        agentId: text(row.agent_id),
+        conversationId: text(row.conversation_id),
+        notes: text(row.notes),
+        updatedAt: text(row.updated_at),
+      }),
+    );
+  }
+
+  putScratchpad(agentId: string, conversationId: string, notes: string): Scratchpad {
+    const timestamp = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO scratchpads (agent_id, conversation_id, notes, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(agent_id, conversation_id) DO UPDATE SET notes = excluded.notes, updated_at = excluded.updated_at`,
+      )
+      .run(agentId, conversationId, notes, timestamp);
+    const saved = this.getScratchpad(agentId, conversationId);
+    if (!saved) throw new StoreError("internal", "scratchpad write did not persist");
+    return saved;
+  }
+
+  getMemory(agentId: string): MemoryDocument | null {
+    const row = this.db.prepare("SELECT * FROM memories WHERE agent_id = ?").get(agentId) as Row | undefined;
+    return row
+      ? MemoryDocument.parse({
+          agentId: text(row.agent_id),
+          content: text(row.content),
+          updatedAt: text(row.updated_at),
+        })
+      : null;
+  }
+
+  putMemory(agentId: string, content: string): MemoryDocument {
+    const timestamp = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO memories (agent_id, content, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
+      )
+      .run(agentId, content, timestamp);
+    const saved = this.getMemory(agentId);
+    if (!saved) throw new StoreError("internal", "memory write did not persist");
+    return saved;
+  }
+}

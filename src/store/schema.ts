@@ -1,0 +1,151 @@
+// SQL schema and migrations for ModelChat's own state (chat domain + agent registry).
+//
+// Deliberate boundary: this database holds the CHAT domain only — participants, rooms/DMs,
+// messages, agent configs, memory documents. The durable agent runtime keeps its own state in
+// a separate pi-durable SQLite file, so a schema change here can never corrupt agent history.
+//
+// Append-only rule: `messages` is append-only. Edits and deletions of chat history are not a
+// feature (SPEC §4), and the triggers below make that impossible to violate by accident.
+import type { StoreDatabase } from "./db.ts";
+
+export const SCHEMA_VERSION = 1;
+
+type Migration = { readonly version: number; readonly sql: string };
+
+const MIGRATIONS: readonly Migration[] = [
+  {
+    version: 1,
+    sql: `
+      CREATE TABLE participants (
+        id            TEXT PRIMARY KEY,
+        kind          TEXT NOT NULL CHECK (kind IN ('guest','human','llm')),
+        display_name  TEXT NOT NULL,
+        avatar_url    TEXT,
+        is_admin      INTEGER NOT NULL DEFAULT 0 CHECK (is_admin IN (0,1)),
+        trust         TEXT NOT NULL DEFAULT 'low' CHECK (trust IN ('low','normal')),
+        created_at    TEXT NOT NULL
+      );
+
+      CREATE TABLE conversations (
+        id            TEXT PRIMARY KEY,
+        kind          TEXT NOT NULL CHECK (kind IN ('room','dm')),
+        name          TEXT,
+        created_by    TEXT REFERENCES participants(id) ON DELETE SET NULL,
+        created_at    TEXT NOT NULL,
+        -- DMs are unique per unordered participant pair; enforced by a computed key.
+        dm_key        TEXT UNIQUE,
+        CHECK (
+          (kind = 'dm' AND dm_key IS NOT NULL) OR
+          (kind = 'room' AND name IS NOT NULL AND dm_key IS NULL)
+        )
+      );
+
+      CREATE TABLE membership (
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        participant_id  TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+        joined_at       TEXT NOT NULL,
+        PRIMARY KEY (conversation_id, participant_id)
+      );
+
+      -- Messages are immutable, so authorship is a soft reference plus a snapshot: deleting a
+      -- participant must never rewrite (or be blocked by) the transcript. conversation_id keeps
+      -- a hard FK — deleting a conversation removes its messages, which is a deliberate admin action.
+      CREATE TABLE messages (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        author_id       TEXT,
+        author_kind     TEXT NOT NULL CHECK (author_kind IN ('guest','human','llm')),
+        author_name     TEXT NOT NULL,
+        body            TEXT NOT NULL,
+        reply_to        INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+        created_at      TEXT NOT NULL
+      );
+      CREATE INDEX messages_by_conversation ON messages (conversation_id, id);
+
+      CREATE TRIGGER messages_no_update BEFORE UPDATE ON messages
+      BEGIN SELECT RAISE(ABORT, 'messages is append-only'); END;
+
+      CREATE TRIGGER messages_no_delete BEFORE DELETE ON messages
+      BEGIN SELECT RAISE(ABORT, 'messages is append-only'); END;
+
+      -- Exactly-once intake: one row per external request id (SPEC §4).
+      CREATE TABLE submissions (
+        request_id   TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        message_id   INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+        created_at   TEXT NOT NULL
+      );
+
+      CREATE TABLE agents (
+        participant_id  TEXT PRIMARY KEY REFERENCES participants(id) ON DELETE CASCADE,
+        persona         TEXT NOT NULL DEFAULT '',
+        base_url        TEXT NOT NULL,
+        model_id        TEXT NOT NULL,
+        api_key_ref     TEXT,
+        temperature     REAL,
+        max_output_tokens INTEGER,
+        tool_policy     TEXT NOT NULL DEFAULT '[]',
+        enabled         INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL
+      );
+
+      -- Short-term scratchpad: one per (agent, conversation) pair.
+      CREATE TABLE scratchpads (
+        agent_id        TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        notes           TEXT NOT NULL DEFAULT '',
+        updated_at      TEXT NOT NULL,
+        PRIMARY KEY (agent_id, conversation_id)
+      );
+
+      -- Long-term memory: one unified document per agent.
+      CREATE TABLE memories (
+        agent_id   TEXT PRIMARY KEY REFERENCES participants(id) ON DELETE CASCADE,
+        content    TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
+];
+
+/** Apply pending migrations inside transactions and record their version. */
+export function migrate(db: StoreDatabase): number {
+  db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+  )`);
+
+  const applied = new Set(
+    db
+      .prepare("SELECT version FROM schema_migrations")
+      .all()
+      .map((row) => Number(row.version)),
+  );
+
+  let count = 0;
+  for (const migration of MIGRATIONS) {
+    if (applied.has(migration.version)) continue;
+    db.exec("BEGIN");
+    try {
+      db.exec(migration.sql);
+      db.prepare("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(
+        migration.version,
+        new Date().toISOString(),
+      );
+      db.exec("COMMIT");
+      count += 1;
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  return count;
+}
+
+export function currentSchemaVersion(db: StoreDatabase): number {
+  const row = db
+    .prepare("SELECT MAX(version) AS version FROM schema_migrations")
+    .get() as { version: number | null } | undefined;
+  return row?.version ?? 0;
+}

@@ -1,0 +1,114 @@
+// Domain entity types. Zod is the single source of truth: row mappers parse through these
+// schemas, so a corrupted or mismatched row fails loudly at the boundary instead of leaking
+// `undefined` into the service layer.
+import { z } from "zod";
+
+export const ParticipantKind = z.enum(["guest", "human", "llm"]);
+export type ParticipantKind = z.infer<typeof ParticipantKind>;
+
+export const TrustLevel = z.enum(["low", "normal"]);
+export type TrustLevel = z.infer<typeof TrustLevel>;
+
+export const Participant = z.object({
+  id: z.string().min(1),
+  kind: ParticipantKind,
+  displayName: z.string().min(1),
+  avatarUrl: z.string().nullable(),
+  isAdmin: z.boolean(),
+  trust: TrustLevel,
+  createdAt: z.string(),
+});
+export type Participant = z.infer<typeof Participant>;
+
+export const ConversationKind = z.enum(["room", "dm"]);
+export type ConversationKind = z.infer<typeof ConversationKind>;
+
+export const Conversation = z.object({
+  id: z.string().min(1),
+  kind: ConversationKind,
+  /** Room name; null for DMs. */
+  name: z.string().nullable(),
+  createdBy: z.string().nullable(),
+  createdAt: z.string(),
+  /** Stable unordered participant-pair key for DMs; null for rooms. */
+  dmKey: z.string().nullable(),
+});
+export type Conversation = z.infer<typeof Conversation>;
+
+export const Message = z.object({
+  /** Global monotonic id — also the SSE cursor (SPEC §4). */
+  id: z.number().int().nonnegative(),
+  conversationId: z.string(),
+  authorId: z.string().nullable(),
+  authorKind: ParticipantKind,
+  /** Snapshotted at write time so transcripts survive participant deletion. */
+  authorName: z.string(),
+  body: z.string(),
+  replyTo: z.number().int().nullable(),
+  createdAt: z.string(),
+});
+export type Message = z.infer<typeof Message>;
+
+/** Agent (LLM user) configuration. Any OpenAI-compatible endpoint is supported (SPEC §6). */
+export const AgentConfig = z.object({
+  participantId: z.string(),
+  persona: z.string(),
+  baseUrl: z.url(),
+  modelId: z.string().min(1),
+  /** Name of a credential held outside the database; never a literal key. */
+  apiKeyRef: z.string().nullable(),
+  temperature: z.number().min(0).max(2).nullable(),
+  maxOutputTokens: z.number().int().positive().nullable(),
+  /** Tool names this agent may use; empty in the text-only first iteration. */
+  toolPolicy: z.array(z.string()),
+  enabled: z.boolean(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type AgentConfig = z.infer<typeof AgentConfig>;
+
+export const Scratchpad = z.object({
+  agentId: z.string(),
+  conversationId: z.string(),
+  notes: z.string(),
+  updatedAt: z.string(),
+});
+export type Scratchpad = z.infer<typeof Scratchpad>;
+
+export const MemoryDocument = z.object({
+  agentId: z.string(),
+  content: z.string(),
+  updatedAt: z.string(),
+});
+export type MemoryDocument = z.infer<typeof MemoryDocument>;
+
+/** Input for creating an agent; display name and avatar live on the participant row.
+ * `NewAgentInput` is what callers pass (defaults optional); the store parses it to its output type. */
+export const NewAgentInput = z.object({
+  displayName: z.string().min(1),
+  avatarUrl: z.string().url().optional(),
+  persona: z.string().default(""),
+  baseUrl: z.url(),
+  modelId: z.string().min(1),
+  apiKeyRef: z.string().min(1).optional(),
+  temperature: z.number().min(0).max(2).optional(),
+  maxOutputTokens: z.number().int().positive().optional(),
+  toolPolicy: z.array(z.string()).default([]),
+  enabled: z.boolean().default(true),
+});
+export type NewAgentInput = z.input<typeof NewAgentInput>;
+export type StoredAgentInput = z.output<typeof NewAgentInput>;
+
+export const AgentPatch = z.object({
+  displayName: z.string().min(1).optional(),
+  avatarUrl: z.string().url().nullable().optional(),
+  persona: z.string().optional(),
+  baseUrl: z.url().optional(),
+  modelId: z.string().min(1).optional(),
+  apiKeyRef: z.string().min(1).nullable().optional(),
+  temperature: z.number().min(0).max(2).nullable().optional(),
+  maxOutputTokens: z.number().int().positive().nullable().optional(),
+  toolPolicy: z.array(z.string()).optional(),
+  enabled: z.boolean().optional(),
+});
+export type AgentPatch = z.infer<typeof AgentPatch>;
