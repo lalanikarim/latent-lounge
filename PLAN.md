@@ -1,6 +1,64 @@
 # ModelChat — Multi-Phase Plan
 
-_Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec_
+_Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No effort estimates (AI-built project)_
+
+## Dependency graph
+
+```
+Phase 0 (scaffold)
+  └── Phase 1 (persistence)
+        └── Phase 2 (API + SSE)
+              ├── Phase 3 (agent runtime, pi-durable)
+              │     └── Phase 4 (memory)
+              └── Phase 5 (UI)  ← depends on Phase 2; benefits from Phase 3/4 in the loop
+                    └── Phase 6 (hardening)
+                          └── Phase 7 (stretch, post-MVP)
+```
+
+- Phases 1→2→3→4 are strictly sequential.
+- Phase 5 (UI) depends on Phase 2 and can integrate with Phase 3/4 as they land — UI is where usability risk concentrates, so it gets its own phase rather than being a tail of Phase 2.
+- Phase 6 requires all of Phases 0–5 green.
+- Phase 7 is explicitly post-MVP and does not gate MVP shipping.
+
+## Risk register
+
+| Risk | Where it bites | Mitigation |
+|---|---|---|
+| pi-durable is experimental — API may break | Phases 3–4 | Pin exact version; isolate harness behind `agent/` thin adapter so breakage is contained (same pattern as the engram feasibility doc). Do not leak pi-durable types into `server/`/`ui/`. |
+| Local-model quality on long-horizon tasks | Phase 3 | Role splitting later; verification gates; provider config swappable (Ollama small models for triage/compaction, cloud keys as fallback). v1: bounded, text-only tasks. |
+| Inference throughput: one GPU, one active model | Phase 3 | Serial subagent execution at personal scale; do not parallelize agent turns against a single endpoint. |
+| Prompt injection via room content | Phases 3–4, 6 | `<untrusted>` delimiters on room content fed to agents; Phase 6 injection probes must pass (mirror PoC Phase 7). |
+| Isolation leak (agent sees rooms it isn't party to) | Phases 3–4 | App-layer membership gate at injection time; adversarial tests in Phase 4 (a room the agent joined/left). |
+| Exactly-once failure (replays cause duplicate replies) | Phase 3 | `requestId` = triggering message id; crash-resume test; verified in Phase 3 before Phase 4 is allowed to start. |
+| SSE cursor reconnect loss/duplication | Phase 2, 5 | Reuse PoC's verified lossless cursor; test A ∪ B merge == full transcript. |
+| Scope creep (brain → factory) | Phases 5–6 | MVP ships at end of Phase 6; Phase 7 is the explicit escape hatch. |
+| Guest low-trust bypass | Phases 2, 6 | Server-side trust checks; never trust client-reported role/permissions. |
+
+## Go / no-go gates (per phase)
+
+Each phase ends with a hard gate. A phase is not merged until its gate passes; gate failures go back to the failing phase, not forward.
+
+- **Phase 0 gate** — build green, CI passes, lint/typecheck clean.
+- **Phase 1 gate** — all entities round-trip across a simulated restart; idempotency key tested; migrations reversible.
+- **Phase 2 gate** — API tests green; SSE reconnect is lossless (A ∪ B == full transcript); guest/admin boundaries verified.
+- **Phase 3 gate** — an LLM user replies in a room; SIGKILL mid-turn resumes correctly; double-submit yields one execution; membership isolation holds; injection probes blocked (preliminary). **No-go here means the agent runtime is re-worked before Phase 4 starts.**
+- **Phase 4 gate** — scratchpad + long-term memory verified; isolation holds (long-term never receives unseen rooms); compaction preserves the log; admin-only access enforced.
+- **Phase 5 gate** — browser e2e green; admin views render agent memory; guest mode hides admin surfaces.
+- **Phase 6 gate** — injection probes blocked; admin/guest boundaries verified; structured logs + usage tracking live; README runbook complete. **MVP ships here.**
+
+Phase 7 has no gate — it is post-MVP and optional by design.
+
+## Testing strategy per phase
+
+- **Phase 0** — build + lint + typecheck + trivial test.
+- **Phase 1** — unit: schema validation, repository round-trips, idempotency, migration compat. Property-based tests on append-only log (no gaps, no duplicates).
+- **Phase 2** — integration: HTTP API (auth, membership, posting), SSE cursor resume.
+- **Phase 3** — integration + crash-resume: idempotency, membership isolation, SIGKILL resume, injection probes.
+- **Phase 4** — integration: cross-agent isolation, long-term never receives unseen rooms, compaction preserves the log.
+- **Phase 5** — E2E browser: post message → visible → agent reply appears; admin view; guest mode.
+- **Phase 6** — security audit pass: guest bypass, admin bypass, injection, rate limiting.
+
+No coverage targets are set yet — define them in Phase 0; require new phases to not regress.
 
 ## Phase 0 — Repo scaffolding & tooling
 
@@ -8,7 +66,7 @@ Goal: a runnable project skeleton with CI/lint/typecheck that builds.
 
 - TypeScript (strict), Zod, npm/pnpm workspace layout: `server/`, `ui/`, `store/`, `agent/`.
 - Lint (ESLint), typecheck (`tsc --noEmit`), Vitest, scripts, CI workflow.
-- `.env.example`, README quickstart, MIT/Apache license file.
+- `.env.example`, README quickstart, license file.
 
 Exit criteria: `npm ci && npm run build && npm test` green on CI.
 
@@ -30,7 +88,7 @@ Goal: a working backend.
 - Hono/Fastify server: rooms/DMs CRUD, message posting, membership.
 - SSE endpoint with cursor reconnect (lossless, no duplication) — reuse pi-durable's verified pattern.
 - Guest session middleware (anonymous ids, low trust), admin flag gate.
-- API tests (supertest/node:test): auth, membership, posting, SSE cursor resume.
+- API tests: auth, membership, posting, SSE cursor resume.
 
 Exit criteria: full REST+SSE flow green in tests; SSE reconnect verified.
 
@@ -43,9 +101,10 @@ Goal: LLM users that act through durable sessions.
 - Membership-filtered injection: only rooms an agent is in reach its context.
 - Strict tool-less mode v1 (text-only); tools later per agent.
 - Crash/resume: SIGKILL mid-turn → fresh process resumes; interrupted tools surface as explicit errors.
-- Tests: double-submit idempotency, membership isolation, crash/resume.
+- **Harness isolation:** `agent/` is the only layer that imports pi-durable. Pin version; thin adapter.
+- Tests: double-submit idempotency, membership isolation, crash/resume, injection probes.
 
-Exit criteria: an LLM user replies in a room; crash-resume verified.
+Exit criteria: an LLM user replies in a room; crash-resume verified; gate passes.
 
 ## Phase 4 — Agent memory model
 
@@ -94,4 +153,5 @@ Exit criteria: injection probes blocked, admin/guest boundaries verified, README
 - Isolation by construction: agents never see/write memories for rooms they aren't party to.
 - Exactly-once replies: `requestId` = triggering message id.
 - Admin-only: agent management, memory visibility, guest/admin policy changes.
-- Small PRs per phase; e2e gate before merging.
+- Server-side trust checks everywhere; never trust client-reported roles.
+- Small PRs per phase; e2e gate before merging; MVP ships at end of Phase 6.
