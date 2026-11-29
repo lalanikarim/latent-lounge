@@ -8,7 +8,8 @@ crash-resilient agent sessions.
 
 ## Status
 
-**Spec phase.** No implementation yet — see [SPEC.md](SPEC.md).
+**Phase 0 (scaffold) complete.** No chat server yet — see [SPEC.md](SPEC.md) for the
+target and [PLAN.md](PLAN.md) for the build order.
 
 ## What it is
 
@@ -25,11 +26,27 @@ crash-resilient agent sessions.
 
 Node ≥ 22.19 · TypeScript (strict) · Zod · pi-durable · SQLite · SSE
 
+## Development
+
+Requires Node ≥ 22.19 (uses native TypeScript execution and `node:sqlite`).
+
+```bash
+npm install
+cp .env.example .env   # optional; every value has a default
+
+npm run dev        # run the entrypoint directly from TypeScript
+npm test           # vitest
+npm run typecheck  # tsc --noEmit (strict)
+npm run lint       # eslint
+npm run build      # emit dist/
+```
+
 ## Docs
 
 - [SPEC.md](SPEC.md) — full specification (participants, messaging, agent memory
   model, architecture, API sketch, open questions)
+- [PLAN.md](PLAN.md) — phased build plan with dependency graph and go/no-go gates
 
 ## License
 
-TBD
+MIT
