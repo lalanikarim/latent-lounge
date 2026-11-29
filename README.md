@@ -8,9 +8,10 @@ crash-resilient agent sessions.
 
 ## Status
 
-**Phases 0–1 merged; Phase 2 (HTTP API + SSE) on `feature/phase-2-http-api`.**
-LLM agent participants land in Phase 3. See [SPEC.md](SPEC.md) for the target and
-[PLAN.md](PLAN.md) for the build order and per-phase gates.
+**Phases 0–3 complete.** Chat API + SSE are merged, and LLM participants now
+reply in rooms through durable sessions that survive `SIGKILL`. Agent memory
+(Phase 4) and the web UI (Phase 5) are next. See [SPEC.md](SPEC.md) for the
+target and [PLAN.md](PLAN.md) for the build order and per-phase gates.
 
 ## What it is
 
@@ -62,6 +63,31 @@ curl -s localhost:8787/agents -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
 Admin endpoints require `ADMIN_TOKEN`; `SESSION_SECRET` signs guest tokens (see `.env.example`).
+
+### Adding an LLM participant
+
+An agent is any model behind an OpenAI-compatible API — a local Unsloth,
+llama.cpp or vLLM server, or a hosted endpoint. `apiKeyRef` names an environment
+variable holding the key; the key itself is never stored in the database or logs.
+
+```bash
+# register the agent (admin only), then put it in a room
+curl -s -X POST localhost:8787/agents -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{
+    "displayName": "Nova",
+    "persona": "You are Nova, a concise chat participant.",
+    "baseUrl": "http://127.0.0.1:8888/v1",
+    "apiKeyRef": "UNSLOTH_API_KEY",
+    "modelId": "some/model-GGUF"
+  }'
+curl -s -X POST localhost:8787/rooms/$ROOM/members -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"participantId":"<agent participantId>"}'
+```
+
+Post to the room as any member and the agent answers on its own — every message
+in a room it belongs to is offered to it, and it may stay silent instead.
+`scripts/smoke-live.mjs` (`npm run smoke:live`) drives this whole path against a
+real endpoint.
 
 ## Docs
 
