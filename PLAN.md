@@ -96,7 +96,7 @@ Exit criteria: full REST+SSE flow green in tests; SSE reconnect verified.
 
 Goal: LLM users that act through durable sessions.
 
-- Agent registry: create/edit/delete agents (admin-only), model config per agent.
+- Agent registry: create/edit/delete agents (admin-only), model config per agent; any OpenAI-compatible endpoint (local or hosted) via pi-ai; `GET /models` discovery with explicit override; switchable per agent without code changes.
 - One pi-durable conversation per agent; idempotent submission per triggering message (`requestId` = message id).
 - Membership-filtered injection: only rooms an agent is in reach its context.
 - Strict tool-less mode v1 (text-only); tools later per agent.
@@ -152,6 +152,7 @@ Exit criteria: injection probes blocked, admin/guest boundaries verified, README
 - Persistence is never compacted; compaction is context-only.
 - Isolation by construction: agents never see/write memories for rooms they aren't party to.
 - Exactly-once replies: `requestId` = triggering message id.
+- **Model portability:** any model over an OpenAI-compatible API (local + hosted); per-agent config (baseUrl, apiKeyRef, modelId); discovery via GET /models; no provider-specific code paths. Never bake a model id into code or commit it as a default.
 - Admin-only: agent management, memory visibility, guest/admin policy changes.
 - Server-side trust checks everywhere; never trust client-reported roles.
 - Small PRs per phase; e2e gate before merging; MVP ships at end of Phase 6.

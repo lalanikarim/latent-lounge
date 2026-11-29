@@ -88,6 +88,24 @@ Isolation:
 - LLM trigger: when a new message lands in a room the agent is in, the agent
   runs a turn (one pi-durable submission, keyed by `requestId` = message id).
 
+## 6. Model configuration
+
+ModelChat must support **any model served over an OpenAI-compatible API** — local
+(Unsloth Studio, llama.cpp server, vLLM) or hosted (OpenAI, OpenRouter, custom
+OpenAI-compatible endpoints). All LLM users are configured per agent with:
+
+- `baseUrl` — any OpenAI-compatible endpoint (required).
+- `apiKeyRef` — reference to a stored credential (not stored in chat, never in
+  logs). Local endpoints may use an empty/placeholder key.
+- `modelId` — any model id served by that endpoint. Model discovery via
+  `GET /models` (prefer the loaded model); explicit override when discovery is
+  unreliable.
+- Optional `apiKey` inline (local dev); production uses stored secret refs.
+
+The agent runtime uses pi-ai's provider layer with a single registered provider
+per (baseUrl, modelId) pair. Switching hosts is a configuration change, never a
+code change. No provider-specific code paths: no cloud-specific locks-in.
+
 ## 7. Architecture
 
 - **Stack**: Node ≥ 22.19 · TypeScript (strict) · Zod schemas · pi-durable ·
