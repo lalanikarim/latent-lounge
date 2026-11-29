@@ -244,14 +244,24 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({ ok: true });
   });
 
-  /** Admin-only introspection into an agent's short and long term memory. */
+  /** Admin-only introspection into an agent's short and long term memory (SPEC §5). */
   app.get("/agents/:id/memory", (c) => {
     requireAdmin(c, auth());
     const agentId = c.req.param("id");
     if (!store.getAgent(agentId)) throw new HttpError(404, "no such agent");
     return c.json({
       memory: store.getMemory(agentId),
-      scratchpads: store.listScratchpads(agentId),
+      // Scratchpad notes are stored as a structured document; decode it for readability and fall
+      // back to raw text so nothing is hidden if the format ever changes.
+      scratchpads: store.listScratchpads(agentId).map((pad) => {
+        let parsed: unknown = pad.notes;
+        try {
+          parsed = JSON.parse(pad.notes) as unknown;
+        } catch {
+          /* keep raw */
+        }
+        return { ...pad, roomName: store.getConversation(pad.conversationId)?.name ?? pad.conversationId, notes: parsed };
+      }),
     });
   });
 

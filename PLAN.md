@@ -10,7 +10,7 @@ _Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No
 | 1 — persistence & data model | ✅ complete, merged to `main` — 26 store tests, forward-only migrations, append-only triggers |
 | 2 — HTTP API + SSE | ✅ complete (`feature/phase-2-http-api`) — 43 tests total; SSE cursor reconnect verified lossless |
 | 3 — durable agent runtime | ✅ complete (`feature/phase-3-agent-runtime`) — 58 tests; real-model end-to-end reply + SIGKILL crash-resume verified |
-| 4 — agent memory | schema present (`scratchpads`, `memories`); runtime not started |
+| 4 — agent memory | ✅ complete (`feature/phase-4-agent-memory`) — scratchpad per room + distilled long-term doc, injection, admin view; 75 tests; live distillation verified against a real model |
 | 5 — web UI | not started |
 | 6 — hardening | not started |
 | 7 — stretch | post-MVP |
@@ -26,6 +26,9 @@ _Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No
 - **Exactly-once is attempt-scoped:** the reply ledger keys on `(agent_id, trigger_message)` with an `attempt` counter, and the pi-durable `requestId` is `{message}:{agent}:{attempt}`. Replaying a completed attempt resolves without a model call; a *failed* attempt settles permanently inside pi-durable, so failures open a fresh attempt id instead of sticking.
 - **Recovery runs at boot:** claims left at `reply_message = 0` are re-driven — first under the recorded request id (free if generation had finished), then once more under the next attempt. Harness setting `afterFailedRun: "continue"` is required, otherwise inputs queue forever behind a failed run.
 - **Admin membership routes** (`POST`/`DELETE /rooms/:id/members`) were pulled forward from Phase 4 so agents can be placed in rooms end-to-end.
+- **Memory is written by an explicit pass, not by the agent.** v1 agents are tool-less (SPEC §6), so they cannot write their own scratchpad: every handled message appends to the room's scratchpad — including turns where the agent stayed silent, so passive internalizing still accumulates — and overflow distills into the long-term document.
+- **Long term is written before short term is trimmed.** A failed distillation leaves the scratchpad untouched (facts cannot be lost to a bad model call), and the pass retries at the next overflow. Distillation runs on the agent's own model, outside its conversation, with a hard timeout so a wedged endpoint never stalls the chat queue.
+- **`MEMORY_MAX_ENTRIES`** tunes how long an agent keeps a room verbatim before distilling; default 24.
 
 ## Dependency graph
 

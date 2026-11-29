@@ -8,9 +8,9 @@ crash-resilient agent sessions.
 
 ## Status
 
-**Phases 0–3 complete.** Chat API + SSE are merged, and LLM participants now
-reply in rooms through durable sessions that survive `SIGKILL`. Agent memory
-(Phase 4) and the web UI (Phase 5) are next. See [SPEC.md](SPEC.md) for the
+**Phases 0–4 complete.** Chat API + SSE are merged, LLM participants reply in
+rooms through durable sessions that survive `SIGKILL`, and they carry per-room
+scratchpads plus a distilled long-term memory. The web UI (Phase 5) is next. See [SPEC.md](SPEC.md) for the
 target and [PLAN.md](PLAN.md) for the build order and per-phase gates.
 
 ## What it is
@@ -86,8 +86,17 @@ curl -s -X POST localhost:8787/rooms/$ROOM/members -H "authorization: Bearer $AD
 
 Post to the room as any member and the agent answers on its own — every message
 in a room it belongs to is offered to it, and it may stay silent instead.
-`scripts/smoke-live.mjs` (`npm run smoke:live`) drives this whole path against a
-real endpoint.
+
+Memory has two tiers: a scratchpad per room (recent exchanges plus a summary) and
+one long-term document per agent that older notes distill into. Both are admin-only —
+normal users can only probe what an agent knows by talking to it.
+
+```bash
+curl -s localhost:8787/agents/$AGENT/memory -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+`scripts/smoke-live.mjs` (`npm run smoke:live`) drives this whole path — chat, SSE,
+memory distillation — against a real endpoint.
 
 ## Docs
 

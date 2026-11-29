@@ -21,6 +21,8 @@ const server = spawn(process.execPath, ["src/main.ts"], {
     DATA_DIR: dataDir,
     ADMIN_TOKEN: ADMIN,
     SESSION_SECRET: "smoke-session-secret-0123456789",
+    // Force the scratchpad to overflow so the memory distillation pass runs for real.
+    MEMORY_MAX_ENTRIES: "1",
     MC_SMOKE_REF: process.env.MC_SMOKE_KEY ?? "",
   },
   stdio: ["ignore", "pipe", "pipe"],
@@ -104,6 +106,26 @@ try {
     second = transcript.messages.find((m) => m.authorKind === "llm" && m.id > before) ?? null;
   }
   console.log("FOLLOW-UP REPLY:", second?.body.slice(0, 200) ?? "(none)");
+
+  await call("POST", "/messages", { conversationId: room.room.id, body: "Remember this codeword for later: banana-tripod." }, guestHeaders);
+
+  // Long-term memory is written by a distillation pass after the scratchpad overflows.
+  let mem = null;
+  const memoryDeadline = Date.now() + 120_000;
+  while (Date.now() < memoryDeadline) {
+    mem = await call("GET", `/agents/${agent.participant.id}/memory`);
+    if (mem.memory && String(mem.memory.content).length > 0) break;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+
+  // The scratchpad is rewritten just after long-term memory is written; give it a moment.
+  await new Promise((r) => setTimeout(r, 5000));
+  mem = await call("GET", `/agents/${agent.participant.id}/memory`);
+
+  // Admin-only memory view: short term plus the distilled long-term document.
+  const pad = mem.scratchpads[0];
+  console.log("MEMORY SCRATCHPAD:", JSON.stringify(pad?.notes).slice(0, 400));
+  console.log("MEMORY LONG-TERM:", mem.memory ? String(mem.memory.content).slice(0, 300) : "(none yet — distills on overflow)");
   console.log("SMOKE OK");
 } finally {
   server.kill("SIGTERM");

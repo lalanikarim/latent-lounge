@@ -328,6 +328,26 @@ describe("agents", () => {
     expect(memory.memory).toBeNull();
     expect(memory.scratchpads).toEqual([]);
   });
+
+  it("decodes scratchpad notes and labels the room for admins", async () => {
+    const created = (await (
+      await harness.app.request("/agents", { method: "POST", headers: { ...json, ...bearer(harness.adminToken) }, body: JSON.stringify(agentInput) })
+    ).json()) as { participant: { id: string } };
+    const id = created.participant.id;
+
+    const adminId = harness.store.listParticipants()[0]?.id ?? "";
+    const room = harness.store.createRoom({ name: "lobby", createdBy: adminId });
+    harness.store.putMemory(id, "Karim ships on Fridays");
+    harness.store.putScratchpad(id, room.id, JSON.stringify({ summary: "planning chat", entries: [] }));
+
+    const body = (await (
+      await harness.app.request(`/agents/${id}/memory`, { headers: bearer(harness.adminToken) })
+    ).json()) as { memory: { content: string }; scratchpads: { roomName: string; notes: { summary: string } }[] };
+
+    expect(body.memory.content).toBe("Karim ships on Fridays");
+    expect(body.scratchpads[0]?.roomName).toBe("lobby");
+    expect(body.scratchpads[0]?.notes.summary).toBe("planning chat");
+  });
 });
 
 describe("SSE stream", () => {
