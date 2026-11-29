@@ -291,6 +291,12 @@ export class ChatStore {
     return messageFrom(row);
   }
 
+  /** One message by id, if it still exists. */
+  getMessage(id: number): Message | null {
+    const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
+    return row ? messageFrom(row) : null;
+  }
+
   /** Messages in one conversation with `id > after`, oldest first. */
   listMessages(conversationId: string, options: { after?: number; limit?: number } = {}): Message[] {
     const limit = Math.min(options.limit ?? 100, 500);
@@ -435,6 +441,92 @@ export class ChatStore {
   deleteAgent(participantId: string): void {
     // Deleting the participant cascades to agents, membership, scratchpads and memory.
     this.deleteParticipant(participantId);
+  }
+
+  // ---- durable agent wiring ---------------------------------------------------
+
+  /** The durable conversation id mapped to an agent, if one exists. */
+  getAgentConversation(agentId: string): number | null {
+    const row = this.db.prepare("SELECT durable_id FROM agent_conversations WHERE agent_id = ?").get(agentId) as
+      | Row
+      | undefined;
+    return row ? Number(row.durable_id) : null;
+  }
+
+  /** Record the durable conversation created for an agent. */
+  setAgentConversation(agentId: string, durableId: number): void {
+    this.db
+      .prepare("INSERT INTO agent_conversations (agent_id, durable_id, created_at) VALUES (?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET durable_id = excluded.durable_id")
+      .run(agentId, durableId, nowIso());
+  }
+
+  /** All enabled agents that are members of a conversation, excluding one participant. */
+  respondersFor(conversationId: string, excludeParticipantId: string): AgentConfig[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT a.* FROM agents a
+           JOIN membership m ON m.participant_id = a.participant_id
+           WHERE m.conversation_id = ? AND a.participant_id <> ? AND a.enabled = 1
+           ORDER BY a.created_at, a.participant_id`,
+        )
+        .all(conversationId, excludeParticipantId) as Row[]
+    ).map(agentFrom);
+  }
+
+  /**
+   * Claim the right to answer `triggerMessage` as `agentId`. Returns the attempt-scoped request
+   * id, or null when this pair already produced its outcome. Concurrent claims resolve through
+   * the primary key: only one caller inserts the row.
+   */
+  claimAgentReply(agentId: string, triggerMessage: number): { requestId: string; attempt: number } | null {
+    const timestamp = nowIso();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO agent_replies (agent_id, trigger_message, request_id, attempt, reply_message, created_at, updated_at)
+         VALUES (?, ?, ?, 1, 0, ?, ?)`,
+      )
+      .run(agentId, triggerMessage, `${triggerMessage}:${agentId}:1`, timestamp, timestamp);
+
+    const row = this.db
+      .prepare("SELECT request_id, attempt, reply_message FROM agent_replies WHERE agent_id = ? AND trigger_message = ?")
+      .get(agentId, triggerMessage) as Row | undefined;
+    if (!row) return null;
+    if (Number(row.reply_message) !== 0) return null; // already answered or deliberately silent
+    return { requestId: text(row.request_id), attempt: Number(row.attempt) };
+  }
+
+  /** Mark an attempt failed and open the next one, so a later run retries under a new request id. */
+  failAgentReply(agentId: string, triggerMessage: number): void {
+    // One statement: the new request id is derived from the incremented attempt, so every retry
+    // gets an id pi-durable has not seen.
+    this.db
+      .prepare(
+        `UPDATE agent_replies
+         SET attempt = attempt + 1, request_id = ? || ':' || ? || ':' || (attempt + 1), updated_at = ?
+         WHERE agent_id = ? AND trigger_message = ? AND reply_message = 0`,
+      )
+      .run(String(triggerMessage), agentId, nowIso(), agentId, triggerMessage);
+  }
+
+  /** Record which chat message a claimed reply produced (-1 for deliberate silence). */
+  completeAgentReply(agentId: string, triggerMessage: number, replyMessage: number): void {
+    this.db
+      .prepare("UPDATE agent_replies SET reply_message = ?, updated_at = ? WHERE agent_id = ? AND trigger_message = ?")
+      .run(replyMessage, nowIso(), agentId, triggerMessage);
+  }
+
+  /** Claims taken but never completed — the work a restarted process must finish. */
+  pendingAgentReplies(): { agentId: string; triggerMessage: number; attempt: number }[] {
+    return (
+      this.db
+        .prepare("SELECT agent_id, trigger_message, attempt FROM agent_replies WHERE reply_message = 0")
+        .all() as Row[]
+    ).map((row) => ({
+      agentId: text(row.agent_id),
+      triggerMessage: Number(row.trigger_message),
+      attempt: Number(row.attempt),
+    }));
   }
 
   // ---- memory (admin-only visibility is enforced at the API layer) -----------

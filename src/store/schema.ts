@@ -8,7 +8,7 @@
 // feature (SPEC §4), and the triggers below make that impossible to violate by accident.
 import type { StoreDatabase } from "./db.ts";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 type Migration = { readonly version: number; readonly sql: string };
 
@@ -104,6 +104,34 @@ const MIGRATIONS: readonly Migration[] = [
         agent_id   TEXT PRIMARY KEY REFERENCES participants(id) ON DELETE CASCADE,
         content    TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    version: 2,
+    sql: `
+      -- Mapping from an LLM participant to its one durable conversation (SPEC §5: an agent is
+      -- aware of every conversation it belongs to through a single context). The durable side
+      -- lives in pi-durable's own database; this table only points at it.
+      CREATE TABLE agent_conversations (
+        agent_id    TEXT PRIMARY KEY REFERENCES participants(id) ON DELETE CASCADE,
+        durable_id  INTEGER NOT NULL UNIQUE,
+        created_at  TEXT NOT NULL
+      );
+
+      -- One row per (agent, trigger message): the exactly-once ledger for agent replies. The
+      -- attempt counter scopes pi-durable request ids, so a failed turn can be retried under a
+      -- fresh id while a crashed-but-submitted attempt still dedupes against itself.
+      CREATE TABLE agent_replies (
+        agent_id         TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+        trigger_message  INTEGER NOT NULL,
+        request_id       TEXT NOT NULL UNIQUE,
+        attempt          INTEGER NOT NULL DEFAULT 1,
+        -- 0: in flight, -1: settled without posting a message (silence), >0: posted chat message id.
+        reply_message    INTEGER NOT NULL DEFAULT 0,
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL,
+        PRIMARY KEY (agent_id, trigger_message)
       );
     `,
   },
