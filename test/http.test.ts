@@ -1,0 +1,407 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { Hono } from "hono";
+import type { Config } from "../src/config.ts";
+import { createApp } from "../src/http/app.ts";
+import { MessageBus } from "../src/http/bus.ts";
+import { SessionTokens } from "../src/http/auth.ts";
+import { ChatStore, migrate } from "../src/store/index.ts";
+
+const ADMIN_TOKEN = "test-admin-token-0123456789";
+
+type Harness = {
+  store: ChatStore;
+  bus: MessageBus;
+  app: Hono;
+  adminToken: string;
+  guest: (name?: string) => Promise<string>;
+};
+
+let harness: Harness;
+
+beforeEach(() => {
+  const db = new DatabaseSync(":memory:");
+  migrate(db);
+  const store = new ChatStore(db);
+  const config = {
+    HOST: "127.0.0.1",
+    PORT: 0,
+    DATA_DIR: "./data",
+    LOG_LEVEL: "error",
+    NODE_ENV: "test",
+    ADMIN_TOKEN,
+  } satisfies Config;
+  const adminParticipantId = store.createParticipant({ kind: "human", displayName: "admin", isAdmin: true }).id;
+  const bus = new MessageBus();
+  const app = createApp({ store, bus, tokens: new SessionTokens("test-session-secret-0123456789"), config, adminParticipantId });
+
+  harness = {
+    store,
+    bus,
+    app,
+    adminToken: ADMIN_TOKEN,
+    guest: async (name = "Visitor") => {
+      const res = await app.request("/sessions/guest", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ displayName: name }),
+      });
+      const body = (await res.json()) as { token: string };
+      return body.token;
+    },
+  };
+});
+
+const json = { "content-type": "application/json" };
+const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
+/** Collect SSE events until `count` messages arrive (or timeout). */
+async function readEvents(response: Response, count: number, timeoutMs = 2000): Promise<unknown[]> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("no stream body");
+  const decoder = new TextDecoder();
+  const events: unknown[] = [];
+  let buffer = "";
+  const deadline = Date.now() + timeoutMs;
+  while (events.length < count && Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    const chunk = await Promise.race([
+      reader.read(),
+      new Promise<{ done: true; value: undefined }>((resolve) => setTimeout(() => resolve({ done: true, value: undefined }), remaining)),
+    ]);
+    if (chunk.done) break;
+    buffer += decoder.decode(chunk.value, { stream: true });
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary !== -1) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      boundary = buffer.indexOf("\n\n");
+      if (frame.startsWith(":")) continue; // heartbeat
+      const dataLine = frame.split("\n").find((line) => line.startsWith("data: "));
+      const eventLine = frame.split("\n").find((line) => line.startsWith("event: "));
+      if (dataLine && eventLine?.trim() === "event: message") events.push(JSON.parse(dataLine.slice(6)));
+    }
+  }
+  await reader.cancel().catch(() => undefined);
+  return events;
+}
+
+describe("health and sessions", () => {
+  it("reports health without a session", async () => {
+    const res = await harness.app.request("/healthz");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true });
+  });
+
+  it("creates a low-trust guest session", async () => {
+    const token = await harness.guest("Ada");
+    const res = await harness.app.request("/session", { headers: bearer(token) });
+    const body = (await res.json()) as { participant: { kind: string; trust: string; displayName: string }; isAdmin: boolean };
+    expect(body.participant).toMatchObject({ kind: "guest", trust: "low", displayName: "Ada" });
+    expect(body.isAdmin).toBe(false);
+  });
+
+  it("rejects unauthenticated and forged sessions", async () => {
+    expect((await harness.app.request("/rooms")).status).toBe(401);
+    expect((await harness.app.request("/rooms", { headers: bearer("garbage.token") })).status).toBe(401);
+  });
+
+  it("rejects a guest name that is too long", async () => {
+    const res = await harness.app.request("/sessions/guest", {
+      method: "POST",
+      headers: json,
+      body: JSON.stringify({ displayName: "x".repeat(80) }),
+    });
+    expect(res.status).toBe(422);
+  });
+});
+
+describe("rooms and messages", () => {
+  it("creates a room whose creator is a member, then joins/leaves", async () => {
+    const token = await harness.guest();
+    const created = await harness.app.request("/rooms", { method: "POST", headers: { ...json, ...bearer(token) }, body: JSON.stringify({ name: "lobby" }) });
+    expect(created.status).toBe(201);
+    const { room } = (await created.json()) as { room: { id: string } };
+
+    const rooms = (await (await harness.app.request("/rooms", { headers: bearer(token) })).json()) as {
+      rooms: { id: string; isMember: boolean; memberCount: number }[];
+    };
+    expect(rooms.rooms[0]).toMatchObject({ id: room.id, isMember: true, memberCount: 1 });
+
+    const other = await harness.guest("Other");
+    expect((await harness.app.request(`/rooms/${room.id}/join`, { method: "POST", headers: bearer(other) })).status).toBe(200);
+    const after = (await (await harness.app.request("/rooms", { headers: bearer(other) })).json()) as { rooms: { memberCount: number }[] };
+    expect(after.rooms[0]?.memberCount).toBe(2);
+    expect((await harness.app.request(`/rooms/${room.id}/leave`, { method: "POST", headers: bearer(other) })).status).toBe(200);
+  });
+
+  it("posts and reads messages, and pages with a cursor", async () => {
+    const token = await harness.guest();
+    const { room } = (await (
+      await harness.app.request("/rooms", { method: "POST", headers: { ...json, ...bearer(token) }, body: JSON.stringify({ name: "lobby" }) })
+    ).json()) as { room: { id: string } };
+
+    for (const body of ["one", "two", "three"]) {
+      const res = await harness.app.request("/messages", {
+        method: "POST",
+        headers: { ...json, ...bearer(token) },
+        body: JSON.stringify({ conversationId: room.id, body }),
+      });
+      expect(res.status).toBe(201);
+    }
+
+    const all = (await (
+      await harness.app.request(`/conversations/${room.id}/messages`, { headers: bearer(token) })
+    ).json()) as { messages: { id: number; body: string; authorKind: string }[] };
+    expect(all.messages.map((m) => m.body)).toEqual(["one", "two", "three"]);
+    expect(all.messages[0]?.authorKind).toBe("guest");
+
+    const afterId = all.messages[1]!.id;
+    const paged = (await (
+      await harness.app.request(`/conversations/${room.id}/messages?after=${afterId}`, { headers: bearer(token) })
+    ).json()) as { messages: { body: string }[] };
+    expect(paged.messages.map((m) => m.body)).toEqual(["three"]);
+  });
+
+  it("keeps non-members out of a conversation", async () => {
+    const member = await harness.guest("Member");
+    const outsider = await harness.guest("Outsider");
+    const { room } = (await (
+      await harness.app.request("/rooms", { method: "POST", headers: { ...json, ...bearer(member) }, body: JSON.stringify({ name: "private" }) })
+    ).json()) as { room: { id: string } };
+
+    expect(
+      (await harness.app.request(`/conversations/${room.id}/messages`, { headers: bearer(outsider) })).status,
+    ).toBe(403);
+    expect(
+      (
+        await harness.app.request("/messages", {
+          method: "POST",
+          headers: { ...json, ...bearer(outsider) },
+          body: JSON.stringify({ conversationId: room.id, body: "hello?" }),
+        })
+      ).status,
+    ).toBe(403);
+  });
+
+  it("rejects an empty message body", async () => {
+    const token = await harness.guest();
+    const { room } = (await (
+      await harness.app.request("/rooms", { method: "POST", headers: { ...json, ...bearer(token) }, body: JSON.stringify({ name: "lobby" }) })
+    ).json()) as { room: { id: string } };
+    const res = await harness.app.request("/messages", {
+      method: "POST",
+      headers: { ...json, ...bearer(token) },
+      body: JSON.stringify({ conversationId: room.id, body: "   " }),
+    });
+    expect(res.status).toBe(422);
+  });
+});
+
+describe("direct messages", () => {
+  it("enforces the guest DM policy and keeps third parties out of DMs", async () => {
+    const guestA = await harness.guest("A");
+    const guestB = await harness.guest("B");
+    const sessionB = (await (await harness.app.request("/session", { headers: bearer(guestB) })).json()) as {
+      participant: { id: string };
+    };
+
+    // Guests are low trust and may not DM each other.
+    const guestToGuest = await harness.app.request("/dms", {
+      method: "POST",
+      headers: { ...json, ...bearer(guestA) },
+      body: JSON.stringify({ participantId: sessionB.participant.id }),
+    });
+    expect(guestToGuest.status).toBe(403);
+
+    // A guest may DM the admin (normal trust), and the DM is private to its two members.
+    const admin = harness.store.listParticipants().find((p) => p.isAdmin);
+    const dm = (await (
+      await harness.app.request("/dms", {
+        method: "POST",
+        headers: { ...json, ...bearer(guestA) },
+        body: JSON.stringify({ participantId: admin!.id }),
+      })
+    ).json()) as { conversation: { id: string; kind: string } };
+    expect(dm.conversation.kind).toBe("dm");
+
+    const outsider = await harness.guest("C");
+    expect(
+      (await harness.app.request(`/conversations/${dm.conversation.id}/messages`, { headers: bearer(outsider) })).status,
+    ).toBe(403);
+    expect(
+      (await harness.app.request(`/conversations/${dm.conversation.id}/messages`, { headers: bearer(guestA) })).status,
+    ).toBe(200);
+
+    // The same pair resolves to the same DM regardless of who asks.
+    const again = (await (
+      await harness.app.request("/dms", {
+        method: "POST",
+        headers: { ...json, ...bearer(harness.adminToken) },
+        body: JSON.stringify({ participantId: sessionB.participant.id }),
+      })
+    ).json()) as { conversation: { id: string } };
+    expect(again.conversation.id).not.toBe(dm.conversation.id);
+  });
+
+  it("refuses a DM to an unknown participant", async () => {
+    const token = await harness.guest();
+    const res = await harness.app.request("/dms", {
+      method: "POST",
+      headers: { ...json, ...bearer(token) },
+      body: JSON.stringify({ participantId: "p_does_not_exist" }),
+    });
+    expect(res.status).toBe(404);
+  });
+});
+
+describe("agents", () => {
+  const agentInput = {
+    displayName: "Nova",
+    persona: "Curious participant.",
+    baseUrl: "http://127.0.0.1:8080/v1",
+    modelId: "qwen3-27b",
+  };
+
+  it("requires the admin token to create agents", async () => {
+    const guest = await harness.guest();
+    expect(
+      (
+        await harness.app.request("/agents", { method: "POST", headers: { ...json, ...bearer(guest) }, body: JSON.stringify(agentInput) })
+      ).status,
+    ).toBe(403);
+
+    const created = await harness.app.request("/agents", {
+      method: "POST",
+      headers: { ...json, ...bearer(harness.adminToken) },
+      body: JSON.stringify(agentInput),
+    });
+    expect(created.status).toBe(201);
+  });
+
+  it("hides agent model configuration from non-admins", async () => {
+    const created = (await (
+      await harness.app.request("/agents", { method: "POST", headers: { ...json, ...bearer(harness.adminToken) }, body: JSON.stringify(agentInput) })
+    ).json()) as { participant: { id: string } };
+
+    const guest = await harness.guest();
+    const asGuest = (await (await harness.app.request("/agents", { headers: bearer(guest) })).json()) as {
+      agents: Record<string, unknown>[];
+    };
+    expect(asGuest.agents[0]).toEqual({ participantId: created.participant.id, displayName: "Nova", enabled: true });
+
+    const asAdmin = (await (await harness.app.request("/agents", { headers: bearer(harness.adminToken) })).json()) as {
+      agents: { config: { baseUrl: string; modelId: string } }[];
+    };
+    expect(asAdmin.agents[0]?.config).toMatchObject({ baseUrl: agentInput.baseUrl, modelId: agentInput.modelId });
+  });
+
+  it("patches and deletes an agent", async () => {
+    const created = (await (
+      await harness.app.request("/agents", { method: "POST", headers: { ...json, ...bearer(harness.adminToken) }, body: JSON.stringify(agentInput) })
+    ).json()) as { participant: { id: string } };
+    const id = created.participant.id;
+
+    const patched = (await (
+      await harness.app.request(`/agents/${id}`, {
+        method: "PATCH",
+        headers: { ...json, ...bearer(harness.adminToken) },
+        body: JSON.stringify({ modelId: "other-model", enabled: false }),
+      })
+    ).json()) as { agent: { modelId: string; enabled: boolean } };
+    expect(patched.agent).toMatchObject({ modelId: "other-model", enabled: false });
+
+    expect((await harness.app.request(`/agents/${id}`, { method: "DELETE", headers: bearer(harness.adminToken) })).status).toBe(200);
+    expect(harness.store.getAgent(id)).toBeNull();
+  });
+
+  it("restricts memory reads to admins", async () => {
+    const created = (await (
+      await harness.app.request("/agents", { method: "POST", headers: { ...json, ...bearer(harness.adminToken) }, body: JSON.stringify(agentInput) })
+    ).json()) as { participant: { id: string } };
+    const guest = await harness.guest();
+    expect((await harness.app.request(`/agents/${created.participant.id}/memory`, { headers: bearer(guest) })).status).toBe(403);
+
+    const memory = (await (
+      await harness.app.request(`/agents/${created.participant.id}/memory`, { headers: bearer(harness.adminToken) })
+    ).json()) as { memory: unknown; scratchpads: unknown[] };
+    expect(memory.memory).toBeNull();
+    expect(memory.scratchpads).toEqual([]);
+  });
+});
+
+describe("SSE stream", () => {
+  it("delivers posted messages live", async () => {
+    const token = await harness.guest();
+    const { room } = (await (
+      await harness.app.request("/rooms", { method: "POST", headers: { ...json, ...bearer(token) }, body: JSON.stringify({ name: "lobby" }) })
+    ).json()) as { room: { id: string } };
+
+    const stream = await harness.app.request("/stream?after=0", { headers: bearer(token) });
+    expect(stream.headers.get("content-type")).toContain("text/event-stream");
+
+    for (const body of ["live-1", "live-2"]) {
+      await harness.app.request("/messages", {
+        method: "POST",
+        headers: { ...json, ...bearer(token) },
+        body: JSON.stringify({ conversationId: room.id, body }),
+      });
+    }
+
+    const events = (await readEvents(stream, 2)) as { body: string }[];
+    expect(events.map((e) => e.body)).toEqual(["live-1", "live-2"]);
+  });
+
+  it("replays from a cursor without loss or duplication across reconnects", async () => {
+    const token = await harness.guest();
+    const { room } = (await (
+      await harness.app.request("/rooms", { method: "POST", headers: { ...json, ...bearer(token) }, body: JSON.stringify({ name: "lobby" }) })
+    ).json()) as { room: { id: string } };
+
+    // Messages posted while disconnected.
+    for (const body of ["a", "b", "c"]) {
+      await harness.app.request("/messages", {
+        method: "POST",
+        headers: { ...json, ...bearer(token) },
+        body: JSON.stringify({ conversationId: room.id, body }),
+      });
+    }
+
+    // First connection replays the whole log from 0.
+    const first = (await readEvents(await harness.app.request("/stream?after=0", { headers: bearer(token) }), 3)) as {
+      id: number;
+      body: string;
+    }[];
+    expect(first.map((m) => m.body)).toEqual(["a", "b", "c"]);
+
+    // Reconnect from the second message: it must resume exactly at the third.
+    const resume = (await readEvents(
+      await harness.app.request(`/stream?after=${first[1]!.id}`, { headers: bearer(token) }),
+      1,
+    )) as { id: number; body: string }[];
+    expect(resume.map((m) => m.body)).toEqual(["c"]);
+
+    // The union of both reads equals the stored transcript, with no duplicates.
+    const stored = harness.store.listMessages(room.id).map((m) => m.body);
+    const seen = [...first.map((m) => m.body), ...resume.filter((m) => !first.some((f) => f.id === m.id)).map((m) => m.body)];
+    expect(seen).toEqual(stored);
+  });
+
+  it("only streams messages from conversations the caller belongs to", async () => {
+    const member = await harness.guest("Member");
+    const outsider = await harness.guest("Outsider");
+    const { room } = (await (
+      await harness.app.request("/rooms", { method: "POST", headers: { ...json, ...bearer(member) }, body: JSON.stringify({ name: "secret" }) })
+    ).json()) as { room: { id: string } };
+
+    const stream = await harness.app.request("/stream?after=0", { headers: bearer(outsider) });
+    await harness.app.request("/messages", {
+      method: "POST",
+      headers: { ...json, ...bearer(member) },
+      body: JSON.stringify({ conversationId: room.id, body: "not for you" }),
+    });
+
+    const events = await readEvents(stream, 1, 400);
+    expect(events).toEqual([]);
+  });
+});

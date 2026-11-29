@@ -29,10 +29,17 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ADMIN_TOKEN: "too-short" })).toThrow(/ADMIN_TOKEN/);
   });
 
-  it("requires an admin token in production", () => {
+  it("requires an admin token and a session secret in production", () => {
     expect(() => loadConfig({ NODE_ENV: "production" })).toThrow(/ADMIN_TOKEN is required/);
+    expect(() => loadConfig({ NODE_ENV: "production", ADMIN_TOKEN: "a-long-enough-secret" })).toThrow(
+      /SESSION_SECRET is required/,
+    );
     expect(() =>
-      loadConfig({ NODE_ENV: "production", ADMIN_TOKEN: "a-long-enough-secret" }),
+      loadConfig({
+        NODE_ENV: "production",
+        ADMIN_TOKEN: "a-long-enough-secret",
+        SESSION_SECRET: "another-long-enough-secret",
+      }),
     ).not.toThrow();
   });
 });

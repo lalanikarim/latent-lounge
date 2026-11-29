@@ -19,6 +19,8 @@
   },
   "dependencies": {
     "@earendil-works/pi-durable": "1.7.0",
+    "@hono/node-server": "^2.1.11",
+    "hono": "^4.13.23",
     "zod": "^4.6.7"
   },
   "devDependencies": {

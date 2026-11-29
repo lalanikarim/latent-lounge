@@ -10,6 +10,11 @@ const EnvSchema = z.object({
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).default("info"),
   /** Shared secret for admin endpoints; required in production. */
   ADMIN_TOKEN: z.string().min(16).optional(),
+  /**
+   * Signing key for guest session tokens. Required in production; otherwise a random per-boot
+   * key is generated, which invalidates guest sessions on restart.
+   */
+  SESSION_SECRET: z.string().min(16).optional(),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 });
 
@@ -27,6 +32,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   const config = parsed.data;
   if (config.NODE_ENV === "production" && config.ADMIN_TOKEN === undefined) {
     throw new Error("invalid configuration:\n  ADMIN_TOKEN is required when NODE_ENV=production");
+  }
+  if (config.NODE_ENV === "production" && config.SESSION_SECRET === undefined) {
+    throw new Error("invalid configuration:\n  SESSION_SECRET is required when NODE_ENV=production");
   }
   return config;
 }

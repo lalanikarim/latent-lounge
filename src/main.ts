@@ -1,15 +1,50 @@
-// Entrypoint. Phase 0 only resolves configuration; the HTTP/SSE server lands in Phase 2 and
-// the durable agent runtime in Phase 3.
+// Entrypoint: open storage, bootstrap identity, serve HTTP + SSE.
+import { serve } from "@hono/node-server";
+import path from "node:path";
 import { loadConfig } from "./config.ts";
+import { createApp } from "./http/app.ts";
+import { MessageBus } from "./http/bus.ts";
+import { SessionTokens } from "./http/auth.ts";
+import { ChatStore, migrate, openStoreDatabase } from "./store/index.ts";
 
 const config = loadConfig();
 
+const db = openStoreDatabase({ file: path.join(config.DATA_DIR, "chat.sqlite") });
+migrate(db);
+const store = new ChatStore(db);
+const bus = new MessageBus();
+
+// The admin bearer token acts as this participant; created once and reused across restarts.
+const adminParticipantId =
+  config.ADMIN_TOKEN === undefined
+    ? undefined
+    : (store.listParticipants().find((p) => p.isAdmin)?.id ??
+      store.createParticipant({ kind: "human", displayName: "admin", isAdmin: true }).id);
+
+// Without an explicit secret, guest sessions are only valid for this process lifetime.
+const sessionSecret = config.SESSION_SECRET ?? SessionTokens.generateSecret();
+if (config.SESSION_SECRET === undefined) {
+  console.warn("[modelchat] SESSION_SECRET unset — guest sessions end when this process exits");
+}
+
+const app = createApp({ store, bus, tokens: new SessionTokens(sessionSecret), config, adminParticipantId });
+
+const server = serve({ fetch: app.fetch, hostname: config.HOST, port: config.PORT });
+const address = server.address();
 console.log(
   JSON.stringify({
-    msg: "modelchat skeleton — no server yet (Phase 2)",
+    msg: "modelchat listening",
     host: config.HOST,
-    port: config.PORT,
+    port: typeof address === "object" && address ? address.port : config.PORT,
     dataDir: config.DATA_DIR,
-    env: config.NODE_ENV,
+    adminEnabled: adminParticipantId !== undefined,
   }),
 );
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    console.log(`[modelchat] ${signal}: closing`);
+    server.close(() => process.exit(0));
+    db.close();
+  });
+}

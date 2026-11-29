@@ -1,0 +1,328 @@
+// HTTP application: routing, request validation, SSE delivery. The store is the only source of
+// truth; this layer never mutates state outside a store call.
+import { Hono, type Context } from "hono";
+import { z } from "zod";
+import type { Config } from "../config.ts";
+import { type ChatStore, NewAgentInput, AgentPatch, StoreError, type Message } from "../store/index.ts";
+import { type MessageBus } from "./bus.ts";
+import {
+  HttpError,
+  type AuthDeps,
+  type Principal,
+  type SessionTokens,
+  clearedSessionCookie,
+  requirePrincipal,
+  sessionCookie,
+} from "./auth.ts";
+
+export type AppDeps = {
+  store: ChatStore;
+  bus: MessageBus;
+  tokens: SessionTokens;
+  config: Config;
+  /** Participant that the admin bearer token acts as, when one is bootstrapped. */
+  adminParticipantId: string | undefined;
+  /** SSE keepalive interval; tests shorten it to avoid waiting. */
+  heartbeatMs?: number | undefined;
+};
+
+const GuestBody = z.object({ displayName: z.string().trim().min(1).max(40) });
+const RoomBody = z.object({ name: z.string().trim().min(1).max(80) });
+const DmBody = z.object({ participantId: z.string().min(1) });
+const MessageBody = z.object({
+  conversationId: z.string().min(1),
+  body: z.string().trim().min(1).max(4000),
+  replyTo: z.coerce.number().int().positive().optional(),
+});
+
+const PAGE_LIMIT = z.coerce.number().int().min(1).max(500).default(100);
+
+/** Wire the store's typed errors onto HTTP statuses. */
+function toHttp(error: unknown): HttpError {
+  if (error instanceof HttpError) return error;
+  if (error instanceof StoreError) {
+    if (error.code === "forbidden") return new HttpError(403, error.message);
+    if (error.code === "not_found") return new HttpError(404, error.message);
+    if (error.code === "invalid") return new HttpError(422, error.message);
+    return new HttpError(500, error.message);
+  }
+  return new HttpError(500, error instanceof Error ? error.message : "internal error");
+}
+
+export function createApp(deps: AppDeps): Hono {
+  const { store, bus, tokens, config } = deps;
+  const app = new Hono();
+
+  const auth = (): AuthDeps => ({ store, tokens, adminToken: config.ADMIN_TOKEN, adminParticipantId: deps.adminParticipantId });
+  const principal = (c: Context): Principal => requirePrincipal(c, auth());
+
+  app.onError((error, c) => {
+    const http = toHttp(error);
+    if (http.status >= 500) console.error("[http]", http.message);
+    return c.json({ error: http.message }, http.status as 400);
+  });
+
+  // ---- health -----------------------------------------------------------------
+
+  app.get("/healthz", (c) => c.json({ ok: true, latestMessageId: store.latestMessageId() }));
+
+  // ---- sessions ---------------------------------------------------------------
+
+  app.post("/sessions/guest", async (c) => {
+    const body = await parseBody(c, GuestBody);
+    const participant = store.createParticipant({ kind: "guest", displayName: body.displayName });
+    const token = tokens.sign(participant.id);
+    c.header("Set-Cookie", sessionCookie(token));
+    return c.json({ participant, token }, 201);
+  });
+
+  app.delete("/sessions/current", (c) => {
+    c.header("Set-Cookie", clearedSessionCookie());
+    return c.json({ ok: true });
+  });
+
+  app.get("/session", (c) => {
+    const who = principal(c);
+    const participant = store.getParticipant(who.participantId);
+    if (!participant) throw new HttpError(403, "session subject no longer exists");
+    return c.json({ participant, isAdmin: who.isAdmin });
+  });
+
+  // ---- participants -----------------------------------------------------------
+
+  app.get("/participants", (c) => {
+    principal(c);
+    return c.json({
+      participants: store.listParticipants().map((p) => ({
+        id: p.id,
+        kind: p.kind,
+        displayName: p.displayName,
+        avatarUrl: p.avatarUrl,
+      })),
+    });
+  });
+
+  // ---- rooms ------------------------------------------------------------------
+
+  app.get("/rooms", (c) => {
+    const who = principal(c);
+    return c.json({
+      rooms: store.listRooms().map((room) => ({
+        id: room.id,
+        name: room.name,
+        createdAt: room.createdAt,
+        isMember: store.isMember(who.participantId, room.id),
+        memberCount: store.membersOf(room.id).length,
+      })),
+    });
+  });
+
+  app.post("/rooms", async (c) => {
+    const who = principal(c);
+    const body = await parseBody(c, RoomBody);
+    return c.json({ room: store.createRoom({ name: body.name, createdBy: who.participantId }) }, 201);
+  });
+
+  app.post("/rooms/:id/join", (c) => {
+    const who = principal(c);
+    const roomId = c.req.param("id");
+    if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
+    store.join(who.participantId, roomId);
+    return c.json({ ok: true });
+  });
+
+  app.post("/rooms/:id/leave", (c) => {
+    const who = principal(c);
+    const roomId = c.req.param("id");
+    if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
+    store.leave(who.participantId, roomId);
+    return c.json({ ok: true });
+  });
+
+  // ---- conversations & messages ----------------------------------------------
+
+  app.get("/conversations", (c) => {
+    const who = principal(c);
+    return c.json({ conversations: store.listConversationsFor(who.participantId) });
+  });
+
+  /** Read a conversation's log. Members only — DMs are never readable by third parties. */
+  app.get("/conversations/:id/messages", (c) => {
+    const who = principal(c);
+    const id = c.req.param("id");
+    const conversation = store.getConversation(id);
+    if (!conversation) throw new HttpError(404, "no such conversation");
+    if (!store.isMember(who.participantId, id)) throw new HttpError(403, "not a member");
+    const after = Number(c.req.query("after") ?? "0");
+    const limit = PAGE_LIMIT.parse(c.req.query("limit") ?? "100");
+    return c.json({ messages: store.listMessages(id, { after: Number.isFinite(after) ? after : 0, limit }) });
+  });
+
+  app.post("/messages", async (c) => {
+    const who = principal(c);
+    const body = await parseBody(c, MessageBody);
+    const message = store.postMessage({
+      conversationId: body.conversationId,
+      authorId: who.participantId,
+      body: body.body,
+      ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }),
+    });
+    bus.publish(message);
+    return c.json({ message }, 201);
+  });
+
+  app.post("/dms", async (c) => {
+    const who = principal(c);
+    const body = await parseBody(c, DmBody);
+    if (body.participantId === who.participantId) throw new HttpError(422, "cannot DM yourself");
+    const other = store.getParticipant(body.participantId);
+    if (!other) throw new HttpError(404, "no such participant");
+    // Guests are low trust: they may open DMs with agents and staff, never with other guests.
+    const me = store.getParticipant(who.participantId);
+    if (me?.trust === "low" && other.trust === "low") {
+      throw new HttpError(403, "guests cannot DM other guests");
+    }
+    return c.json({ conversation: store.getOrCreateDm(who.participantId, other.id) }, 201);
+  });
+
+  // ---- agents (admin only) ----------------------------------------------------
+
+  app.get("/agents", (c) => {
+    const who = principal(c);
+    const agents = store.listAgents();
+    return c.json({
+      agents: agents.map((agent) => {
+        const participant = store.getParticipant(agent.participantId);
+        const publicView = {
+          participantId: agent.participantId,
+          displayName: participant?.displayName ?? "?",
+          enabled: agent.enabled,
+        };
+        // Endpoint and persona details are admin-only configuration.
+        return who.isAdmin ? { ...publicView, config: agent } : publicView;
+      }),
+    });
+  });
+
+  app.post("/agents", async (c) => {
+    requireAdmin(c, auth());
+    const body = await parseBody(c, NewAgentInput);
+    const created = store.createAgent(body);
+    return c.json(created, 201);
+  });
+
+  app.patch("/agents/:id", async (c) => {
+    requireAdmin(c, auth());
+    const body = await parseBody(c, AgentPatch);
+    return c.json({ agent: store.updateAgent(c.req.param("id"), body) });
+  });
+
+  app.delete("/agents/:id", (c) => {
+    requireAdmin(c, auth());
+    store.deleteAgent(c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  /** Admin-only introspection into an agent's short and long term memory. */
+  app.get("/agents/:id/memory", (c) => {
+    requireAdmin(c, auth());
+    const agentId = c.req.param("id");
+    if (!store.getAgent(agentId)) throw new HttpError(404, "no such agent");
+    return c.json({
+      memory: store.getMemory(agentId),
+      scratchpads: store.listScratchpads(agentId),
+    });
+  });
+
+  // ---- realtime ---------------------------------------------------------------
+
+  /**
+   * SSE stream of the global message log. The client sends its last seen id (`after`); we replay
+   * from the store, then tail live events, dropping anything at or below the cursor so a
+   * reconnect can neither lose nor duplicate a message (SPEC §4).
+   */
+  app.get("/stream", (c) => {
+    const who = principal(c);
+    const afterParam = Number(c.req.query("after") ?? store.latestMessageId());
+    let cursor = Number.isFinite(afterParam) && afterParam >= 0 ? afterParam : store.latestMessageId();
+    const heartbeatMs = deps.heartbeatMs ?? 15_000;
+
+    const canSee = (message: Message): boolean => store.isMember(who.participantId, message.conversationId);
+    const encode = new TextEncoder();
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let closed = false;
+        const send = (event: string, data: unknown): void => {
+          if (closed) return;
+          try {
+            controller.enqueue(encode.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+          } catch {
+            closed = true;
+          }
+        };
+
+        send("hello", { cursor });
+
+        // Catch up on whatever happened between the client's cursor and now.
+        for (const message of store.listMessagesSince(cursor)) {
+          cursor = message.id;
+          if (canSee(message)) send("message", message);
+        }
+
+        const unsubscribe = bus.subscribe((message) => {
+          if (message.id <= cursor) return; // already covered by the catch-up read
+          cursor = message.id;
+          if (canSee(message)) send("message", message);
+        });
+        const heartbeat = setInterval(() => {
+          if (closed) return;
+          try {
+            controller.enqueue(encode.encode(": ping\n\n"));
+          } catch {
+            closed = true;
+          }
+        }, heartbeatMs);
+
+        // Cleanup runs when the client disconnects and the stream is cancelled.
+        const cleanup = (): void => {
+          closed = true;
+          unsubscribe();
+          clearInterval(heartbeat);
+        };
+        c.req.raw.signal.addEventListener("abort", cleanup, { once: true });
+      },
+    });
+
+    return new Response(stream, {
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      },
+    });
+  });
+
+  return app;
+}
+
+async function parseBody<T extends z.ZodType>(c: { req: { json(): Promise<unknown> } }, schema: T): Promise<z.infer<T>> {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    throw new HttpError(400, "request body must be valid JSON");
+  }
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw new HttpError(422, `invalid request: ${parsed.error.issues.map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
+  }
+  return parsed.data;
+}
+
+function requireAdmin(c: Context, deps: AuthDeps): Principal {
+  const who = requirePrincipal(c, deps);
+  if (!who.isAdmin) throw new HttpError(403, "admin access required");
+  return who;
+}
