@@ -405,3 +405,69 @@ describe("SSE stream", () => {
     expect(events).toEqual([]);
   });
 });
+
+describe("room membership management (admin)", () => {
+  const adminHeaders = () => ({ ...json, ...bearer(harness.adminToken) });
+
+  it("adds a participant to a room", async () => {
+    const guest = await harness.guest("Alice");
+    const roomRes = await harness.app.request("/rooms", { method: "POST", headers: adminHeaders(), body: JSON.stringify({ name: "lobby" }) });
+    const { room } = (await roomRes.json()) as { room: { id: string } };
+
+    const target = harness.store.createParticipant({ kind: "human", displayName: "Bob" });
+    const res = await harness.app.request(`/rooms/${room.id}/members`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ participantId: target.id }),
+    });
+    expect(res.status).toBe(201);
+    expect(harness.store.isMember(target.id, room.id)).toBe(true);
+
+    const listed = await (await harness.app.request("/rooms", { headers: bearer(guest) })).json() as {
+      rooms: { id: string; memberCount: number }[];
+    };
+    expect(listed.rooms.find((r) => r.id === room.id)?.memberCount).toBe(2); // admin + Bob
+  });
+
+  it("removes a participant from a room", async () => {
+    const adminId = harness.store.listParticipants()[0]?.id ?? "";
+    const room = harness.store.createRoom({ name: "lobby", createdBy: adminId });
+    const target = harness.store.createParticipant({ kind: "human", displayName: "Bob" });
+    harness.store.join(target.id, room.id);
+
+    const res = await harness.app.request(`/rooms/${room.id}/members`, {
+      method: "DELETE",
+      headers: adminHeaders(),
+      body: JSON.stringify({ participantId: target.id }),
+    });
+    expect(res.status).toBe(200);
+    expect(harness.store.isMember(target.id, room.id)).toBe(false);
+  });
+
+  it("rejects non-admins and unknown ids", async () => {
+    const adminId = harness.store.listParticipants()[0]?.id ?? "";
+    const guest = await harness.guest();
+    const room = harness.store.createRoom({ name: "lobby", createdBy: adminId });
+
+    const notAdmin = await harness.app.request(`/rooms/${room.id}/members`, {
+      method: "POST",
+      headers: { ...json, ...bearer(guest) },
+      body: JSON.stringify({ participantId: guest }),
+    });
+    expect(notAdmin.status).toBe(403);
+
+    const noRoom = await harness.app.request("/rooms/c_missing/members", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ participantId: adminId }),
+    });
+    expect(noRoom.status).toBe(404);
+
+    const noParticipant = await harness.app.request(`/rooms/${room.id}/members`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ participantId: "p_missing" }),
+    });
+    expect(noParticipant.status).toBe(404);
+  });
+});

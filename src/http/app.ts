@@ -29,6 +29,7 @@ export type AppDeps = {
 const GuestBody = z.object({ displayName: z.string().trim().min(1).max(40) });
 const RoomBody = z.object({ name: z.string().trim().min(1).max(80) });
 const DmBody = z.object({ participantId: z.string().min(1) });
+const MembershipBody = z.object({ participantId: z.string().min(1) });
 const MessageBody = z.object({
   conversationId: z.string().min(1),
   body: z.string().trim().min(1).max(4000),
@@ -128,6 +129,26 @@ export function createApp(deps: AppDeps): Hono {
     const roomId = c.req.param("id");
     if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
     store.join(who.participantId, roomId);
+    return c.json({ ok: true });
+  });
+
+  /** Admin-only membership management: put an existing participant into a room. */
+  app.post("/rooms/:id/members", async (c) => {
+    requireAdmin(c, auth());
+    const roomId = c.req.param("id");
+    if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
+    const body = await parseBody(c, MembershipBody);
+    if (!store.getParticipant(body.participantId)) throw new HttpError(404, "no such participant");
+    store.join(body.participantId, roomId);
+    return c.json({ ok: true }, 201);
+  });
+
+  app.delete("/rooms/:id/members", async (c) => {
+    requireAdmin(c, auth());
+    const roomId = c.req.param("id");
+    if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
+    const body = await parseBody(c, MembershipBody);
+    store.leave(body.participantId, roomId);
     return c.json({ ok: true });
   });
 

@@ -9,7 +9,7 @@ _Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No
 | 0 — scaffold | ✅ complete, merged to `main` |
 | 1 — persistence & data model | ✅ complete, merged to `main` — 26 store tests, forward-only migrations, append-only triggers |
 | 2 — HTTP API + SSE | ✅ complete (`feature/phase-2-http-api`) — 43 tests total; SSE cursor reconnect verified lossless |
-| 3 — durable agent runtime | not started |
+| 3 — durable agent runtime | ✅ complete (`feature/phase-3-agent-runtime`) — 58 tests; real-model end-to-end reply + SIGKILL crash-resume verified |
 | 4 — agent memory | schema present (`scratchpads`, `memories`); runtime not started |
 | 5 — web UI | not started |
 | 6 — hardening | not started |
@@ -22,6 +22,10 @@ _Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No
 - **Message authorship is a soft reference + snapshot** (`author_id`, `author_kind`, `author_name`): the append-only triggers make an `ON DELETE SET NULL` FK impossible, and rewriting transcripts on deletion would contradict SPEC §4. Deleting a participant leaves their messages attributed by name.
 - **HTTP framework:** Hono (runs tests in-process via `app.request()`, no port binding needed).
 - **Identity:** stateless HMAC-signed guest session tokens (`SESSION_SECRET`) plus an admin bearer token mapped to a bootstrap admin participant. Human password login is still deferred.
+- **Model catalog:** one pi-ai provider per distinct `(baseUrl, apiKeyRef)` pair, always `openai-completions`; rebuilt on each harness use so admin edits apply without restart. pi-ai requires a non-empty key, so keyless local endpoints get a documented placeholder (`modelchat-local`).
+- **Exactly-once is attempt-scoped:** the reply ledger keys on `(agent_id, trigger_message)` with an `attempt` counter, and the pi-durable `requestId` is `{message}:{agent}:{attempt}`. Replaying a completed attempt resolves without a model call; a *failed* attempt settles permanently inside pi-durable, so failures open a fresh attempt id instead of sticking.
+- **Recovery runs at boot:** claims left at `reply_message = 0` are re-driven — first under the recorded request id (free if generation had finished), then once more under the next attempt. Harness setting `afterFailedRun: "continue"` is required, otherwise inputs queue forever behind a failed run.
+- **Admin membership routes** (`POST`/`DELETE /rooms/:id/members`) were pulled forward from Phase 4 so agents can be placed in rooms end-to-end.
 
 ## Dependency graph
 

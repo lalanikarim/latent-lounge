@@ -24,6 +24,19 @@ export default tseslint.config(
     },
   },
   {
+    // Dev scripts run on plain Node outside the TypeScript project.
+    files: ["scripts/**/*.mjs"],
+    languageOptions: {
+      globals: {
+        process: "readonly",
+        console: "readonly",
+        fetch: "readonly",
+        setTimeout: "readonly",
+        TextDecoder: "readonly",
+      },
+    },
+  },
+  {
     files: ["test/**/*.ts"],
     rules: {
       "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }],
