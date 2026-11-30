@@ -16,7 +16,11 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "smoke:live": "node scripts/smoke-live.mjs"
+    "smoke:live": "node scripts/smoke-live.mjs",
+    "dev:web": "npm -w @modelchat/web run dev",
+    "build:web": "npm -w @modelchat/web run build",
+    "test:web": "npm -w @modelchat/web run test",
+    "typecheck:web": "npm -w @modelchat/web run typecheck"
   },
   "dependencies": {
     "@earendil-works/chord": "1.7.0",
@@ -30,8 +34,13 @@
     "@eslint/js": "^10.0.0",
     "@types/node": "^22.19.0",
     "eslint": "^10.16.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.14.0",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.2"
-  }
+  },
+  "workspaces": [
+    "web"
+  ]
 }
