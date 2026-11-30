@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+/* Dark, calm, Slack-adjacent. Tokens only — components compose utilities from these. */
+@theme {
+  --color-canvas: #0b0f14;
+  --color-surface: #121821;
+  --color-surface-raised: #18202b;
+  --color-line: #263140;
+  --color-ink: #e6edf5;
+  --color-muted: #8a99ac;
+  --color-accent: #4c9be8;
+  --color-agent: #b48cf2;
+  --color-guest: #6fd0a3;
+  --color-danger: #ef6a6a;
+
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  @apply bg-canvas text-ink font-sans antialiased;
+}
+
+/* Markdown inside chat bubbles: inherit size, keep spacing tight. */
+.prose-chat :where(p) {
+  @apply my-0 leading-relaxed;
+}
+.prose-chat :where(p + p) {
+  @apply mt-2;
+}
+.prose-chat :where(ul, ol) {
+  @apply my-1 pl-5;
+}
+.prose-chat :where(ul) {
+  @apply list-disc;
+}
+.prose-chat :where(ol) {
+  @apply list-decimal;
+}
+.prose-chat :where(code) {
+  @apply rounded bg-black/40 px-1 py-0.5 font-mono text-[0.85em];
+}
+.prose-chat :where(pre) {
+  @apply my-2 overflow-x-auto rounded-lg bg-black/50 p-3;
+}
+.prose-chat :where(pre code) {
+  @apply bg-transparent p-0;
+}
+.prose-chat :where(a) {
+  @apply text-accent underline underline-offset-2;
+}
+.prose-chat :where(blockquote) {
+  @apply border-l-2 border-line pl-3 text-muted;
+}

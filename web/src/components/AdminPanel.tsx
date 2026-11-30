@@ -1,0 +1,329 @@
+import { useCallback, useEffect, useState, type JSX } from "react";
+import type { DiscoveredModel, NewAgentInput } from "../api/client.ts";
+import type { Agent, MemoryView } from "../api/types.ts";
+import { useSession } from "../state/session.tsx";
+
+/** Admin surfaces: LLM user management and their memory (SPEC §1, §5, §6). */
+export function AdminPanel(): JSX.Element {
+  const { api } = useSession();
+  const [tab, setTab] = useState<"agents" | "memory">("agents");
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setAgents(await api.agents());
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "failed to load agents");
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  return (
+    <section className="flex min-w-0 flex-1 flex-col">
+      <header className="flex items-center gap-4 border-b border-line bg-surface px-5 py-2.5">
+        <h2 className="text-sm font-semibold">Administration</h2>
+        <Tab active={tab === "agents"} onClick={() => setTab("agents")}>
+          LLM users
+        </Tab>
+        <Tab active={tab === "memory"} onClick={() => setTab("memory")}>
+          Memory
+        </Tab>
+      </header>
+
+      {error ? <p className="border-b border-danger/40 bg-danger/10 px-5 py-2 text-xs text-danger">{error}</p> : null}
+
+      {tab === "agents" ? <AgentsTab agents={agents} onChanged={() => void load()} /> : <MemoryTab agents={agents} />}
+    </section>
+  );
+}
+
+function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => void }): JSX.Element {
+  const { api } = useSession();
+  const [draft, setDraft] = useState<NewAgentInput | null>(null);
+
+  const toggle = async (agent: Agent): Promise<void> => {
+    await api.updateAgent(agent.participantId, { enabled: !agent.enabled });
+    onChanged();
+  };
+
+  const remove = async (agent: Agent): Promise<void> => {
+    if (!window.confirm(`Delete ${agent.displayName}? Their durable conversation and memory go with them.`)) return;
+    await api.deleteAgent(agent.participantId);
+    setDraft(null);
+    onChanged();
+  };
+
+  return (
+    <div className="flex-1 overflow-y-auto p-5">
+      <table className="w-full text-left text-sm">
+        <thead className="text-[11px] uppercase tracking-wide text-muted">
+          <tr>
+            <th className="pb-2">Name</th>
+            <th className="pb-2">Model</th>
+            <th className="pb-2">Endpoint</th>
+            <th className="pb-2">State</th>
+            <th className="pb-2"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {agents.map((agent) => (
+            <tr key={agent.participantId} className="border-t border-line/70 align-top">
+              <td className="py-2 font-medium">{agent.displayName}</td>
+              <td className="py-2 font-mono text-xs text-muted">{agent.config?.modelId ?? "—"}</td>
+              <td className="py-2 font-mono text-xs text-muted">{shortUrl(agent.config?.baseUrl)}</td>
+              <td className="py-2">
+                <span className={agent.enabled ? "text-guest" : "text-muted"}>{agent.enabled ? "enabled" : "disabled"}</span>
+              </td>
+              <td className="py-2 text-right">
+                <div className="flex justify-end gap-2">
+                  <button onClick={() => void toggle(agent)} className="rounded border border-line px-2 py-1 text-xs text-muted hover:text-ink">
+                    {agent.enabled ? "disable" : "enable"}
+                  </button>
+                  <button
+                    onClick={() => agent.config && setDraft({ ...toDraft(agent) })}
+                    className="rounded border border-line px-2 py-1 text-xs text-muted hover:text-ink"
+                  >
+                    edit
+                  </button>
+                  <button onClick={() => void remove(agent)} className="rounded border border-danger/40 px-2 py-1 text-xs text-danger">
+                    delete
+                  </button>
+                </div>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      {draft === null ? (
+        <button onClick={() => setDraft(emptyDraft())} className="mt-4 rounded-lg bg-accent px-3 py-2 text-sm font-medium text-black">
+          New LLM user
+        </button>
+      ) : (
+        <AgentForm
+          draft={draft}
+          onCancel={() => setDraft(null)}
+          onSaved={() => {
+            setDraft(null);
+            onChanged();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function AgentForm({ draft, onCancel, onSaved }: { draft: NewAgentInput; onCancel: () => void; onSaved: () => void }): JSX.Element {
+  const { api } = useSession();
+  const [value, setValue] = useState<NewAgentInput>(draft);
+  const [models, setModels] = useState<DiscoveredModel[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const discover = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    try {
+      const found = await api.discoverModels(value.baseUrl, value.apiKeyRef ?? undefined);
+      setModels(found.sort((a, b) => Number(b.loaded) - Number(a.loaded) || a.id.localeCompare(b.id)));
+      if (found.length > 0 && !found.some((model) => model.id === value.modelId)) {
+        setValue((current) => ({ ...current, modelId: (found.find((model) => model.loaded) ?? found[0]!).id }));
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "discovery failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const save = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.createAgent(value);
+      onSaved();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "save failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-5 rounded-xl border border-line bg-surface p-4">
+      <h3 className="text-sm font-semibold">{draft.displayName === "" ? "New LLM user" : `Edit ${draft.displayName}`}</h3>
+      <div className="mt-3 grid gap-3 md:grid-cols-2">
+        <Field label="Display name">
+          <input className={inputClass} value={value.displayName} onChange={(event) => setValue({ ...value, displayName: event.target.value })} />
+        </Field>
+        <Field label="Model id">
+          <div className="flex gap-1">
+            <input className={`${inputClass} flex-1`} value={value.modelId} onChange={(event) => setValue({ ...value, modelId: event.target.value })} list="model-ids" />
+            <button onClick={() => void discover()} disabled={busy || value.baseUrl === ""} className={buttonClass}>
+              {busy ? "…" : "discover"}
+            </button>
+          </div>
+          <datalist id="model-ids">
+            {models.map((model) => (
+              <option key={model.id} value={model.id}>
+                {model.loaded ? "loaded" : ""}
+              </option>
+            ))}
+          </datalist>
+        </Field>
+        <Field label="Base URL (OpenAI-compatible)">
+          <input className={inputClass} placeholder="http://127.0.0.1:8888/v1" value={value.baseUrl} onChange={(event) => setValue({ ...value, baseUrl: event.target.value })} />
+        </Field>
+        <Field label="API key env var">
+          <input className={inputClass} placeholder="UNSLOTH_API_KEY" value={value.apiKeyRef ?? ""} onChange={(event) => setValue({ ...value, apiKeyRef: event.target.value || null })} />
+        </Field>
+        <Field label="Persona" wide>
+          <textarea rows={3} className={inputClass} value={value.persona} onChange={(event) => setValue({ ...value, persona: event.target.value })} />
+        </Field>
+      </div>
+
+      {error ? <p className="mt-3 text-xs text-danger">{error}</p> : null}
+
+      <div className="mt-4 flex gap-2">
+        <button onClick={() => void save()} disabled={busy} className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-black disabled:opacity-50">
+          Save
+        </button>
+        <button onClick={onCancel} className="rounded-lg border border-line px-3 py-1.5 text-sm text-muted hover:text-ink">
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function MemoryTab({ agents }: { agents: Agent[] }): JSX.Element {
+  const { api } = useSession();
+  const [selected, setSelected] = useState<string | null>(agents[0]?.participantId ?? null);
+  const [view, setView] = useState<MemoryView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (selected === null) return;
+    let cancelled = false;
+    api
+      .memory(selected)
+      .then((next) => {
+        if (!cancelled) {
+          setView(next);
+          setError(null);
+        }
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return;
+        setView(null);
+        setError(cause instanceof Error ? cause.message : "failed to load memory");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, selected]);
+
+  if (agents.length === 0) return <p className="p-5 text-sm text-muted">No LLM users yet.</p>;
+
+  return (
+    <div className="flex min-h-0 flex-1">
+      <ul className="w-52 shrink-0 overflow-y-auto border-r border-line p-2">
+        {agents.map((agent) => (
+          <li key={agent.participantId}>
+            <button
+              onClick={() => setSelected(agent.participantId)}
+              className={`w-full rounded-lg px-3 py-1.5 text-left text-sm ${selected === agent.participantId ? "bg-surface-raised text-ink" : "text-muted hover:text-ink"}`}
+            >
+              {agent.displayName}
+            </button>
+          </li>
+        ))}
+      </ul>
+
+      <div className="min-w-0 flex-1 overflow-y-auto p-5">
+        {error ? <p className="text-xs text-danger">{error}</p> : null}
+        {view === null && error === null ? <p className="text-sm text-muted">Loading…</p> : null}
+        {view !== null ? (
+          <>
+            <SectionTitle>Long-term memory</SectionTitle>
+            <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-line bg-surface p-3 text-xs leading-relaxed">
+              {view.memory?.content && view.memory.content !== "" ? view.memory.content : "Nothing distilled yet."}
+            </pre>
+
+            <SectionTitle>Room scratchpads</SectionTitle>
+            {view.scratchpads.length === 0 ? <p className="mt-2 text-xs text-muted">No scratchpads yet.</p> : null}
+            {view.scratchpads.map((pad) => (
+              <div key={pad.conversationId} className="mt-3 rounded-lg border border-line bg-surface p-3">
+                <h4 className="text-xs font-semibold text-muted">{pad.roomName}</h4>
+                {typeof pad.notes === "string" ? (
+                  <p className="mt-1 whitespace-pre-wrap text-xs">{pad.notes}</p>
+                ) : (
+                  <>
+                    {pad.notes.summary !== "" ? <p className="mt-1 whitespace-pre-wrap text-xs text-ink/90">{pad.notes.summary}</p> : null}
+                    <ul className="mt-2 space-y-1">
+                      {pad.notes.entries.slice(-12).map((entry, index) => (
+                        <li key={index} className="text-[11px] text-muted">
+                          <span className="text-ink/80">{entry.author}</span>: {entry.body}
+                          {entry.reply ? <span className="text-agent"> → {entry.reply}</span> : null}
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </div>
+            ))}
+          </>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function emptyDraft(): NewAgentInput {
+  return { displayName: "", persona: "", baseUrl: "", modelId: "", apiKeyRef: null };
+}
+
+function toDraft(agent: Agent): NewAgentInput {
+  const config = agent.config;
+  return {
+    displayName: agent.displayName,
+    persona: config?.persona ?? "",
+    baseUrl: config?.baseUrl ?? "",
+    modelId: config?.modelId ?? "",
+    apiKeyRef: config?.apiKeyRef ?? null,
+  };
+}
+
+const inputClass = "w-full rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-sm outline-none focus:border-accent";
+const buttonClass = "rounded-lg border border-line px-2.5 text-xs text-muted hover:text-ink disabled:opacity-40";
+
+function Field({ label, children, wide }: { label: string; children: React.ReactNode; wide?: boolean }): JSX.Element {
+  return (
+    <label className={`block ${wide ? "md:col-span-2" : ""}`}>
+      <span className="mb-1 block text-[10px] font-semibold uppercase tracking-widest text-muted">{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function SectionTitle({ children }: { children: React.ReactNode }): JSX.Element {
+  return <h3 className="text-[11px] font-semibold uppercase tracking-widest text-muted">{children}</h3>;
+}
+
+function Tab({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }): JSX.Element {
+  return (
+    <button onClick={onClick} className={`rounded px-2 py-1 text-xs ${active ? "bg-surface-raised text-ink" : "text-muted hover:text-ink"}`}>
+      {children}
+    </button>
+  );
+}
+
+function shortUrl(url: string | undefined): string {
+  if (url === undefined) return "—";
+  return url.replace(/^https?:\/\//, "").slice(0, 34);
+}

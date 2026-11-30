@@ -1,0 +1,105 @@
+// Thin typed fetch wrapper. The guest session rides an HttpOnly cookie, so every request is sent
+// with `credentials: "include"`; admin calls additionally carry the shared bearer token, which the
+// server checks before the cookie and resolves to the admin participant.
+import type { Agent, AgentConfig, Conversation, MemoryView, Message, Participant, Room } from "./types.ts";
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+export type NewAgentInput = {
+  displayName: string;
+  persona: string;
+  baseUrl: string;
+  modelId: string;
+  apiKeyRef?: string | null;
+  temperature?: number | null;
+  maxOutputTokens?: number | null;
+};
+
+export type DiscoveredModel = { id: string; loaded: boolean };
+
+export type ClientOptions = {
+  baseUrl?: string;
+  /** Admin bearer token, sent only on calls flagged `admin: true`. */
+  adminToken?: () => string | undefined;
+};
+
+export type ApiClient = ReturnType<typeof createApiClient>;
+
+export function createApiClient(options: ClientOptions = {}) {
+  const base = options.baseUrl ?? "";
+
+  async function request<T>(path: string, init: RequestInit & { admin?: boolean } = {}): Promise<T> {
+    const headers = new Headers(init.headers);
+    if (init.body !== undefined) headers.set("content-type", "application/json");
+    const token = init.admin === true ? options.adminToken?.() : undefined;
+    if (token) headers.set("authorization", `Bearer ${token}`);
+
+    const response = await fetch(`${base}${path}`, { ...init, headers, credentials: "include" });
+    if (!response.ok) {
+      throw new ApiError(response.status, (await readError(response)) ?? `request failed (${response.status})`);
+    }
+    return (await response.json()) as T;
+  }
+
+  return {
+    health: () => request<{ ok: boolean; latestMessageId: number }>("/healthz"),
+
+    guestSession: async (displayName: string) =>
+      (await request<{ participant: Participant; token: string }>("/sessions/guest", { method: "POST", body: JSON.stringify({ displayName }) })).participant,
+    endSession: () => request<{ ok: boolean }>("/sessions/current", { method: "DELETE" }),
+    session: () => request<{ participant: Participant | null; isAdmin: boolean }>("/session"),
+
+    participants: async () => (await request<{ participants: Participant[] }>("/participants")).participants,
+
+    rooms: async () => (await request<{ rooms: Room[] }>("/rooms")).rooms,
+    createRoom: async (name: string) => (await request<{ room: Room }>("/rooms", { method: "POST", body: JSON.stringify({ name }) })).room,
+    joinRoom: (id: string) => request<{ ok: boolean }>(`/rooms/${id}/join`, { method: "POST" }),
+    leaveRoom: (id: string) => request<{ ok: boolean }>(`/rooms/${id}/leave`, { method: "POST" }),
+    roomMembers: async (id: string) => (await request<{ members: Participant[] }>(`/rooms/${id}/members`)).members,
+    addMember: (roomId: string, participantId: string) =>
+      request<{ ok: boolean }>(`/rooms/${roomId}/members`, { method: "POST", body: JSON.stringify({ participantId }), admin: true }),
+    removeMember: (roomId: string, participantId: string) =>
+      request<{ ok: boolean }>(`/rooms/${roomId}/members`, { method: "DELETE", body: JSON.stringify({ participantId }), admin: true }),
+
+    conversations: async () => (await request<{ conversations: Conversation[] }>("/conversations")).conversations,
+    messages: async (conversationId: string, after = 0) =>
+      (await request<{ messages: Message[] }>(`/conversations/${conversationId}/messages?after=${after}`)).messages,
+    send: (conversationId: string, body: string, replyTo?: number) =>
+      request<{ message: Message }>("/messages", {
+        method: "POST",
+        body: JSON.stringify({ conversationId, body, ...(replyTo === undefined ? {} : { replyTo }) }),
+      }),
+    openDm: async (participantId: string) =>
+      (await request<{ conversation: Conversation }>("/dms", { method: "POST", body: JSON.stringify({ participantId }) })).conversation,
+
+    agents: async () => (await request<{ agents: Agent[] }>("/agents")).agents,
+    createAgent: (input: NewAgentInput) =>
+      request<{ participant: Participant; agent: unknown }>("/agents", { method: "POST", body: JSON.stringify(input), admin: true }),
+    updateAgent: (id: string, patch: Partial<AgentConfig>) => request<{ agent: unknown }>(`/agents/${id}`, { method: "PATCH", body: JSON.stringify(patch), admin: true }),
+    deleteAgent: (id: string) => request<{ ok: boolean }>(`/agents/${id}`, { method: "DELETE", admin: true }),
+    memory: (agentId: string) => request<MemoryView>(`/agents/${agentId}/memory`, { admin: true }),
+    discoverModels: async (baseUrl: string, apiKeyRef?: string | null) => {
+      const query = new URLSearchParams({ baseUrl });
+      if (apiKeyRef) query.set("apiKeyRef", apiKeyRef);
+      return (await request<{ models: DiscoveredModel[] }>(`/models?${query.toString()}`, { admin: true })).models;
+    },
+  };
+}
+
+async function readError(response: Response): Promise<string | undefined> {
+  const detail = await response.text().catch(() => "");
+  if (detail === "") return undefined;
+  try {
+    return ((JSON.parse(detail) as { error?: string }).error ?? detail).slice(0, 300);
+  } catch {
+    return detail.slice(0, 300);
+  }
+}
