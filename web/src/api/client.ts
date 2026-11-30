@@ -21,8 +21,10 @@ export type NewAgentInput = {
   apiKeyRef?: string | null;
   temperature?: number | null;
   maxOutputTokens?: number | null;
-  /** Names of model-facing tools this agent may use ("remember" today). */
+  /** Names of model-facing tools this agent may use ("remember", "fetch_url"). */
   toolPolicy?: string[];
+  /** Hosts `fetch_url` may read without an approval round trip. */
+  fetchAllowlist?: string[];
 };
 
 export type DiscoveredModel = { id: string; loaded: boolean };

@@ -56,6 +56,13 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
     dataDir: path.join(config.DATA_DIR, "agents"),
     memory: config.MEMORY_MAX_ENTRIES === undefined ? {} : { maxEntries: config.MEMORY_MAX_ENTRIES },
     approvals: { requireFor: approvalRequiredTools(config), timeoutMs: config.APPROVAL_TIMEOUT_MINUTES * 60_000 },
+    fetch: {
+      timeoutMs: config.FETCH_TIMEOUT_MS,
+      maxBytes: config.FETCH_MAX_BYTES,
+      maxChars: config.FETCH_MAX_CHARS,
+      maxRedirects: config.FETCH_MAX_REDIRECTS,
+      allowPrivateNetwork: config.FETCH_ALLOW_PRIVATE_NETWORK,
+    },
   });
 
   // Serve the compiled UI from the API origin when it has been built; otherwise run API-only and

@@ -61,6 +61,12 @@ export const AgentConfig = z.object({
   maxOutputTokens: z.number().int().positive().nullable(),
   /** Tool names this agent may use; empty in the text-only first iteration. */
   toolPolicy: z.array(z.string()),
+  /**
+   * Hosts this agent may read without asking an admin first — exact hosts, or `*.example.com` for a
+   * host and its subdomains. Not a security boundary against the operator's will (any fetch is still
+   * capped and audited); it decides what parks.
+   */
+  fetchAllowlist: z.array(z.string()),
   enabled: z.boolean(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -107,6 +113,7 @@ export const NewAgentInput = z.object({
   temperature: z.number().min(0).max(2).optional(),
   maxOutputTokens: z.number().int().positive().optional(),
   toolPolicy: z.array(z.string()).default([]),
+  fetchAllowlist: z.array(z.string()).default([]),
   enabled: z.boolean().default(true),
 });
 export type NewAgentInput = z.input<typeof NewAgentInput>;
@@ -122,6 +129,7 @@ export const AgentPatch = z.object({
   temperature: z.number().min(0).max(2).nullable().optional(),
   maxOutputTokens: z.number().int().positive().nullable().optional(),
   toolPolicy: z.array(z.string()).optional(),
+  fetchAllowlist: z.array(z.string()).optional(),
   enabled: z.boolean().optional(),
 });
 export type AgentPatch = z.infer<typeof AgentPatch>;

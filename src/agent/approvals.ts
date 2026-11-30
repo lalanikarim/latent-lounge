@@ -37,8 +37,12 @@ function canonicalJson(value: unknown): string {
 /** What the gate needs to attribute a call and remember it. */
 export type ApprovalGateDeps = {
   store: ChatStore;
-  /** Which tools may not run without a person saying yes first. */
-  requiresApproval(toolName: string): boolean;
+  /**
+   * Whether this particular call may not run without a person saying yes. Per call rather than per
+   * tool name because the answer can depend on what is being asked: reading an approved documentation
+   * host is not the same decision as reading an unknown one.
+   */
+  requiresApproval(request: { toolName: string; agentId: string; arguments: Record<string, unknown> }): boolean;
   /** The agent whose conversation is running, from the harness conversation id. */
   agentForConversation(conversationId: string): string | undefined;
   /** Room and trigger of the turn in flight, for provenance on the audit row. */
@@ -54,6 +58,24 @@ export type ApprovalGate = {
 };
 
 /**
+ * Tool arguments as they arrive from the runtime: an object, or JSON text not yet parsed. The decision has
+ * to read them either way — treating a string as "no arguments" would make every gated call look like it
+ * was asking for nothing, which is exactly backwards.
+ */
+export function normalizeToolArguments(value: unknown): Record<string, unknown> {
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  }
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as Record<string, unknown>;
+  return {};
+}
+
+/**
  * Build the gate extension. It must be selected by every conversation that may call a gated tool —
  * hooks only run for selected extensions — so the runtime installs it unconditionally.
  */
@@ -66,17 +88,20 @@ export function createApprovalGate(deps: ApprovalGateDeps): ApprovalGate {
           const taskId = String(api.taskId);
           const conversationId = String(api.conversationId);
           const agentId = deps.agentForConversation(conversationId);
-          const requiresApproval = deps.requiresApproval(call.name);
+          const args = normalizeToolArguments(call.arguments);
 
-          // Attribute first: an unattributable call cannot be audited, and an unauditable side effect
-          // is worse than a failed one. Ungated tools keep running when identity is missing.
+          // Attribute first: an unattributable call cannot be audited, and an unauditable side effect is
+          // worse than a failed one. Tools that need no decision keep running; anything else stops here.
           if (agentId === undefined) {
-            if (!requiresApproval) return undefined;
+            const asksBlind = deps.requiresApproval({ toolName: call.name, agentId: "", arguments: args });
+            if (!asksBlind) return undefined;
             return { block: "this call could not be attributed to an agent, so it cannot be approved" };
           }
 
+          const requiresApproval = deps.requiresApproval({ toolName: call.name, agentId, arguments: args });
+
           const turn = deps.turnContext(conversationId);
-          const argsJson = JSON.stringify(call.arguments ?? {});
+          const argsJson = JSON.stringify(args);
           const waiting = deps.store.getToolCallByTask(taskId) === null;
           const record = deps.store.recordToolCall({
             taskId,
@@ -85,7 +110,7 @@ export function createApprovalGate(deps: ApprovalGateDeps): ApprovalGate {
             triggerMessage: turn?.triggerMessage ?? null,
             toolName: call.name,
             argumentsJson: argsJson.length > MAX_ARGUMENTS_STORED ? `${argsJson.slice(0, MAX_ARGUMENTS_STORED)}…` : argsJson,
-            argumentsHash: hashToolArguments(call.arguments),
+            argumentsHash: hashToolArguments(args),
             requiresApproval,
           });
           if (waiting && record.requiresApproval) deps.onRequest?.(record);

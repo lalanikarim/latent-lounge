@@ -53,6 +53,11 @@ const numOrNull = (value: unknown): number | null =>
   value === null || value === undefined ? null : Number(value);
 const nowIso = (): string => new Date().toISOString();
 
+/** Host patterns are compared case-insensitively and stored without duplicates or blanks. */
+function normalizeAllowlist(hosts: readonly string[]): string[] {
+  return [...new Set(hosts.map((host) => host.trim().toLowerCase()).filter((host) => host !== ""))];
+}
+
 function participantFrom(row: Row): Participant {
   return Participant.parse({
     id: text(row.id),
@@ -99,6 +104,7 @@ function agentFrom(row: Row): AgentConfig {
     temperature: numOrNull(row.temperature),
     maxOutputTokens: numOrNull(row.max_output_tokens),
     toolPolicy: JSON.parse(strOrNull(row.tool_policy) ?? "[]") as string[],
+    fetchAllowlist: JSON.parse(strOrNull(row.fetch_allowlist) ?? "[]") as string[],
     enabled: bool(row.enabled),
     createdAt: text(row.created_at),
     updatedAt: text(row.updated_at),
@@ -368,8 +374,8 @@ export class ChatStore {
       this.db
         .prepare(
           `INSERT INTO agents (participant_id, persona, base_url, model_id, api_key_ref, temperature,
-                               max_output_tokens, tool_policy, enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                               max_output_tokens, tool_policy, fetch_allowlist, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           participantId,
@@ -380,6 +386,7 @@ export class ChatStore {
           data.temperature ?? null,
           data.maxOutputTokens ?? null,
           JSON.stringify(data.toolPolicy),
+          JSON.stringify(normalizeAllowlist(data.fetchAllowlist)),
           data.enabled ? 1 : 0,
           timestamp,
           timestamp,
@@ -429,7 +436,7 @@ export class ChatStore {
       this.db
         .prepare(
           `UPDATE agents SET persona = ?, base_url = ?, model_id = ?, api_key_ref = ?, temperature = ?,
-                             max_output_tokens = ?, tool_policy = ?, enabled = ?, updated_at = ?
+                             max_output_tokens = ?, tool_policy = ?, fetch_allowlist = ?, enabled = ?, updated_at = ?
            WHERE participant_id = ?`,
         )
         .run(
@@ -440,6 +447,9 @@ export class ChatStore {
           patch.temperature === undefined ? existing.temperature : patch.temperature,
           patch.maxOutputTokens === undefined ? existing.maxOutputTokens : patch.maxOutputTokens,
           JSON.stringify(patch.toolPolicy ?? existing.toolPolicy),
+          patch.fetchAllowlist === undefined
+            ? JSON.stringify(existing.fetchAllowlist)
+            : JSON.stringify(normalizeAllowlist(patch.fetchAllowlist)),
           patch.enabled === undefined ? (existing.enabled ? 1 : 0) : patch.enabled ? 1 : 0,
           timestamp,
           participantId,

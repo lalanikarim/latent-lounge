@@ -121,6 +121,19 @@ When 7.3 adds web fetch, the declaration moves next to the tool and this list be
 
 ## 7.3 — Tool-enabled agents: web fetch
 
+**Status: complete (2026-11-30).** `fetch_url` reads one page per call as text. Scheme and shape checks
+(http(s), credentials in URLs refused); address policy refusing private, loopback, CGNAT, link-local,
+multicast and reserved space — with link-local and the metadata endpoint closed even when
+`FETCH_ALLOW_PRIVATE_NETWORK` opens the rest for development. Validation runs inside the transport's
+`lookup`, so the address actually dialled is the one that was checked; redirects are counted and each hop
+re-validated, which also closes DNS rebinding. Byte/time/content-type caps, HTML reduced to text with
+scripts, styles and comments removed and entities escaped before it reaches a context, clipped to
+`FETCH_MAX_CHARS`. Migration v7 adds `agents.fetch_allowlist`: on-list hosts fetch straight through,
+off-list hosts park at the 7.2 gate, and targets the address policy refuses never open a request — approval
+fatigue is a real failure mode. The gate decision is now per call (`requiresApproval({ toolName, agentId,
+arguments })`), which is what lets one tool be gated by argument; as predicted, `APPROVAL_REQUIRED_TOOLS`
+became the override beside fetch's own rule. Every fetch, refusals included, is an audit row.
+
 **Goal.** First real tool under the gate: read a URL.
 
 **Sketch.** `fetch(url)` with hard caps (size, time, redirects), text extraction, and SSRF guards —

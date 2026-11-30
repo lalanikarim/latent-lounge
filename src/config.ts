@@ -53,6 +53,19 @@ const EnvSchema = z.object({
    * refuses the call — this only decides how long a parked call can hold its agent's queue.
    */
   APPROVAL_TIMEOUT_MINUTES: z.coerce.number().int().min(1).max(7 * 24 * 60).default(60),
+  /** Wall-clock ceiling for one web fetch, redirects included. */
+  FETCH_TIMEOUT_MS: z.coerce.number().int().min(250).max(60_000).default(10_000),
+  /** Bytes a single response may deliver before the fetcher hangs up. */
+  FETCH_MAX_BYTES: z.coerce.number().int().min(1_024).max(16 * 1_048_576).default(2 * 1_048_576),
+  /** Characters of extracted text handed to the model; pages are longer than contexts. */
+  FETCH_MAX_CHARS: z.coerce.number().int().min(500).max(50_000).default(8_000),
+  /** Redirects followed before giving up. Each hop is re-validated against the address policy. */
+  FETCH_MAX_REDIRECTS: z.coerce.number().int().min(0).max(10).default(5),
+  /**
+   * Let fetches reach private, loopback and link-local addresses — which includes every cloud metadata
+   * endpoint. Development and tests only; it is logged loudly at startup when enabled.
+   */
+  FETCH_ALLOW_PRIVATE_NETWORK: booleanFromEnv,
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 });
 

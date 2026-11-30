@@ -50,6 +50,8 @@ export type AgentConfig = {
   temperature: number | null;
   maxOutputTokens: number | null;
   toolPolicy: string[];
+  /** Hosts this agent may fetch without an approval round trip (`example.com`, `*.docs.example.com`). */
+  fetchAllowlist: string[];
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
