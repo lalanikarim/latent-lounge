@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -45,6 +46,44 @@ const lastUserPrompt = (mock: MockOpenAI): string => {
   const body = mock.requests.at(-1)?.body as { messages?: { role: string; content: string }[] } | undefined;
   return (body?.messages ?? []).filter((m) => m.role === "user").at(-1)?.content ?? "";
 };
+
+// ---- crash-resume fixture plumbing ------------------------------------------
+
+/**
+ * Run the crash-resume fixture against a shared chat database and agent directory. Both child streams
+ * are consumed so a full pipe buffer can never block a child.
+ */
+const spawnFixture = (
+  chatDbPath: string,
+  agentsDir: string,
+  mockBaseUrl: string,
+  mode: string,
+  roomId: string,
+  expectedReplies: number,
+) => {
+  const child = spawn(
+    process.execPath,
+    ["test/fixtures/runtime-child.ts", chatDbPath, agentsDir, mockBaseUrl, mode, roomId, String(expectedReplies)],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  child.stdout?.setEncoding("utf8");
+  child.stderr?.resume();
+  return child;
+};
+
+/** Resolve once the fixture prints `marker`; reject if it exits first, so failures say why. */
+const waitForMarker = (child: ReturnType<typeof spawnFixture>, marker: string): Promise<string> =>
+  new Promise((resolve, reject) => {
+    let buffer = "";
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      buffer += String(chunk);
+      if (buffer.includes(marker)) resolve(buffer);
+    });
+    child.on("exit", (code) => reject(new Error(`child exited (${code}) before ${marker}; saw: ${buffer}`)));
+  });
+
+const waitForExit = (child: ReturnType<typeof spawnFixture>): Promise<unknown> =>
+  new Promise((resolve) => child.once("exit", resolve));
 
 describe("model catalog", () => {
   it("gives each endpoint+credential pair a stable provider id", () => {
@@ -232,6 +271,36 @@ describe("agent runtime", () => {
     expect(store.listMessages(room.id).map((m) => m.body)).toEqual(["trigger", "auto reply"]);
   });
 
+  it("owes the reply the moment a trigger is accepted, not when its turn starts", async () => {
+    await runtime.stop();
+    runtime = await createAgentRuntime({
+      store,
+      bus,
+      dataDir: dir,
+      autoTrigger: true,
+      settings: { retry: { enabled: false } },
+    });
+
+    const human = store.createParticipant({ kind: "human", displayName: "Karim" });
+    const { participant } = makeAgent("Nova");
+    const room = store.createRoom({ name: "lobby", createdBy: human.id });
+    store.join(participant.id, room.id);
+    mock.enqueue({ content: "late but owed", delayMs: 400 });
+
+    const trigger = store.postMessage({ conversationId: room.id, authorId: human.id, body: "trigger" });
+    bus.publish(trigger);
+
+    // Deliberately no await between accepting and asserting. The obligation has to be durable before
+    // the response could return — work held only in memory is work a crash takes with it, silently.
+    const owed = store.pendingAgentReplies();
+    expect(owed).toHaveLength(1);
+    expect(owed[0]).toMatchObject({ agentId: participant.id, triggerMessage: trigger.id, attempt: 1 });
+
+    await runtime.idle();
+    expect(store.pendingAgentReplies()).toHaveLength(0);
+    expect(store.listMessages(room.id).map((m) => m.body)).toEqual(["trigger", "late but owed"]);
+  });
+
   it("re-runs claims left unfinished by a crash and posts once", async () => {
     const human = store.createParticipant({ kind: "human", displayName: "Karim" });
     const { participant } = makeAgent("Nova");
@@ -293,7 +362,6 @@ describe("agent runtime", () => {
 
 describe("agent runtime crash resume", () => {
   it("finishes an interrupted turn exactly once in a fresh process", async () => {
-    const { spawn } = await import("node:child_process");
     const { join } = await import("node:path");
 
     // Human, agent, and room are seeded by the parent so both child processes share them.
@@ -318,25 +386,8 @@ describe("agent runtime crash resume", () => {
     mock.enqueue({ content: "survived the crash", delayMs: 4000 });
     mock.enqueue({ content: "survived the crash", delayMs: 300 });
 
-    const childPath = "test/fixtures/runtime-child.ts";
-    // Both streams are consumed so a full pipe buffer can never block a child.
-    const spawnChild = (mode: string) => {
-      const child = spawn(process.execPath, [childPath, chatDbPath, agentsDir, mock.baseUrl, mode, roomId], {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      child.stdout.setEncoding("utf8");
-      child.stderr.resume();
-      return child;
-    };
-    const waitFor = (child: ReturnType<typeof spawnChild>, marker: string) =>
-      new Promise<string>((resolve, reject) => {
-        let buffer = "";
-        child.stdout.on("data", (chunk: string) => {
-          buffer += chunk;
-          if (buffer.includes(marker)) resolve(buffer);
-        });
-        child.on("exit", (code) => reject(new Error(`child exited (${code}) before ${marker}; saw: ${buffer}`)));
-      });
+    const spawnChild = (mode: string) => spawnFixture(chatDbPath, agentsDir, mock.baseUrl, mode, roomId, 1);
+    const waitFor = waitForMarker;
 
     const first = spawnChild("seed");
     await waitFor(first, "TRIGGERED");
@@ -362,6 +413,62 @@ describe("agent runtime crash resume", () => {
     expect(finalStore.pendingAgentReplies()).toHaveLength(0);
     finalDb.close();
   }, 60_000);
+
+  it("answers triggers that were accepted but never started when the process died", async () => {
+    const { join } = await import("node:path");
+
+    const chatDbPath = join(dir, "queued-crash.db");
+    const agentsDir = join(dir, "queued-agents");
+    const seedDb = new DatabaseSync(chatDbPath);
+    migrate(seedDb);
+    const seedStore = new ChatStore(seedDb);
+    const human = seedStore.createParticipant({ kind: "human", displayName: "Karim" });
+    const { participant } = seedStore.createAgent({
+      displayName: "Nova",
+      persona: "",
+      baseUrl: mock.baseUrl,
+      modelId: "test-model",
+    });
+    const room = seedStore.createRoom({ name: "lobby", createdBy: human.id });
+    seedStore.join(participant.id, room.id);
+    const roomId = room.id;
+    seedDb.close();
+
+    // One slow answer so the kill lands while the first turn generates and the other three have never
+    // started. The extra body covers the retry the interrupted attempt needs under a fresh request id.
+    mock.enqueue({ content: "queued reply 1", delayMs: 5000 });
+    for (const body of ["queued reply 2", "queued reply 3", "queued reply 4", "queued retry"])
+      mock.enqueue({ content: body, delayMs: 50 });
+
+    const spawnChild = (mode: string) => spawnFixture(chatDbPath, agentsDir, mock.baseUrl, mode, roomId, 4);
+
+    const first = spawnChild("queue");
+    await waitForMarker(first, "TRIGGERED"); // fixture waits until all four obligations are on disk
+    first.kill("SIGKILL");
+    await waitForExit(first);
+
+    // The whole point: every accepted trigger is owed, not merely the one that was in flight. Before
+    // this fix only 1 of 4 survived, and nothing anywhere reported the other three.
+    const crashDb = new DatabaseSync(chatDbPath);
+    expect(new ChatStore(crashDb).pendingAgentReplies()).toHaveLength(4);
+    crashDb.close();
+
+    const second = spawnChild("resume");
+    await waitForMarker(second, "RECOVERED");
+    second.kill("SIGTERM");
+    await waitForExit(second);
+
+    const finalDb = new DatabaseSync(chatDbPath);
+    const finalStore = new ChatStore(finalDb);
+    const replies = finalStore
+      .listMessages(roomId)
+      .filter((m) => m.authorKind === "llm")
+      .map((m) => m.body);
+    expect(replies).toHaveLength(4); // all four owed replies arrived
+    expect(new Set(replies).size).toBe(4); // ...and each exactly once, however the retries landed
+    expect(finalStore.pendingAgentReplies()).toHaveLength(0);
+    finalDb.close();
+  }, 120_000);
 });
 
 describe("agent memory in the turn pipeline", () => {

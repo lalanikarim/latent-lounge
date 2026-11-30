@@ -81,12 +81,13 @@ Consequences worth knowing:
 
 - A reply is posted at most once per attempt; a crash between posting and settling is resolved by the
   recovery pass rather than duplicated.
-- **The claim is taken when a turn starts, not when its trigger is accepted.** Triggers still waiting in
-  the runtime's in-memory queue when the process dies are lost, and nothing reports them — `/healthz`
-  shows `pendingTurns: 0` afterwards. Measured in `scripts/spike-resume.mjs`: with four triggers posted
-  and a slow endpoint, a mid-flight `SIGKILL` left two of them never reaching the model. So after a crash
-  or deploy, an agent may silently ignore messages sent shortly before it. Fixing this means opening the
-  ledger row at accept time (tracked as P0 in `SPIKE-HA.md`).
+- **The obligation is written when a trigger is accepted, before the response returns** — not when its
+  turn starts. Every reply still owed is therefore on disk, including triggers that had not begun when
+  the process died. Reproduce with `scripts/spike-resume.mjs`: four triggers, a slow endpoint, `SIGKILL`
+  mid-flight → all four answered after restart, none twice.
+- A turn that cannot happen at all — the agent left the room or was deleted between accept and run — is
+  settled as "no reply" rather than left owed. Otherwise recovery would retry an impossible turn on every
+  boot forever.
 - `afterFailedRun: "continue"` means a wedged or erroring endpoint does not block the room's queue —
   the next message starts a new run. Failed turns are recorded with outcome `failed`.
 - Deliberate silence (`NO_REPLY`) settles the claim as answered with no reply message; it is not
@@ -133,8 +134,10 @@ curl -s localhost:8787/healthz
 # {"ok":true,"latestMessageId":412,"uptimeSeconds":3600,"agents":2,"pendingTurns":0,"streams":3}
 ```
 
-- `pendingTurns` — claims taken but not settled. Non-zero and steady means an endpoint is wedged; it
-  drains as turns finish or fail.
+- `pendingTurns` — replies the server still owes (accepted triggers whose claim is unsettled). This is the
+  honest backlog number: it includes work that had not started, so it is the one to watch after a crash or
+  deploy. Non-zero and steady means an endpoint is wedged; it drains as turns finish, fail, or are settled
+  without a reply.
 - `streams` — live SSE connections.
 - Access logs are one JSON line per request (`method`, `path`, `status`, `durationMs`, whether a
   credential was presented) at `LOG_LEVEL=debug`, plus failures at higher levels. Every response

@@ -278,8 +278,10 @@ Broken out with design sketches, exit criteria and ordering rationale in
 - **7.4** ✅ Moderator role (remove/restore with tombstone overlay, per-room mute, rename) + content-addressed attachments with byte-sniffed types.
 - **7.5** ✅ Postgres / HA spike — **no-go**, with numbers ([SPIKE-HA.md](SPIKE-HA.md)): SQLite was never the
   limit, live fan-out is; pi-durable has no shared backend, so HA is blocked on the agent half regardless.
-  Landed prepared-statement reuse, bounded SSE queueing, and a WAL startup fix. Opened as follow-up: reply
-  claims must be persisted at accept time (accepted messages can currently vanish on crash).
+  Landed prepared-statement reuse, bounded SSE queueing, and a WAL startup fix.
+- **7.6** ✅ Crash-safe reply obligations — the spike's P0: reply claims are now opened when a trigger is
+  accepted rather than when its turn starts, so an accepted message can no longer vanish on crash. Verified
+  against the original instrument (4 of 4 triggers survive a mid-queue `SIGKILL`; was 2 of 4).
 
 ## Cross-cutting rules
 

@@ -137,11 +137,19 @@ process dies while triggers sit in that queue, they are gone with no trace:
   another turn).
 - `/healthz` reported `pendingTurns: 0` afterwards, so nothing surfaces the loss.
 
-This breaks the SPEC §4 promise ("exactly-once agent replies", durable submissions) in a way that matters
-to users — an agent silently ignoring someone after a deploy or crash — and it is invisible to monitoring.
-Fix: persist the intent (open the ledger row) at accept time, before the HTTP response, so recovery can
-re-drive everything that was accepted. One row per accepted trigger, which the existing recovery pass
-already knows how to consume.
+This broke the SPEC §4 promise ("exactly-once agent replies", durable submissions) in a way that matters
+to users — an agent silently ignoring someone after a deploy or crash — and it was invisible to monitoring.
+
+**Fixed after the spike**, in `fix/accept-time-reply-claims`: the ledger row is opened when the trigger is
+accepted, before the response returns, so recovery can re-drive everything the server agreed to. The same
+instrument now reads 3 owed turns at the moment of the kill (was 1) and answers **4 of 4** after restart,
+none twice. Two regression tests cover it — one asserting the obligation exists synchronously at accept,
+one killing a child process with three turns still queued — and both fail against the previous behaviour.
+
+One judgement call worth naming: a turn that *cannot* happen (agent left the room, agent deleted) is now
+settled as "no reply" instead of being left owed. Leaving it open would look safer but means recovery
+retries an impossible turn on every boot forever, and a permanently non-zero `pendingTurns` stops being a
+signal anyone can act on.
 
 ## 5. Decision and sequencing
 
@@ -150,7 +158,7 @@ later is not in sight. Instead:
 
 | Priority | Work | Why | Rough shape |
 | --- | --- | --- | --- |
-| **P0** | Persist the reply claim at accept time | Accepted messages currently vanish on crash; breaks a documented guarantee | Small — one ledger write before responding, recovery pass already exists |
+| ~~P0~~ | ~~Persist the reply claim at accept time~~ | Accepted messages vanished on crash; broke a documented guarantee | **Landed** in `fix/accept-time-reply-claims` — 4 of 4 triggers now survive a mid-queue `SIGKILL`, with tests that fail against the old behaviour |
 | ~~P1~~ | ~~Bound SSE queueing per subscriber~~ | One client could grow server memory without limit | **Landed** — stream closes past 512 unread events, 2 tests |
 | ~~P1~~ | ~~Fix the WAL startup race~~ | Second process died at boot with an opaque error | **Landed** — `busy_timeout` first plus bounded retry; simultaneous boot now 2/2 in 3 runs (was 1/2) |
 | **P2** | Resolve membership once per published message | ~⅓ of fan-out CPU, our first scaling limit | Small — one set per publish, shared across subscribers |

@@ -803,15 +803,20 @@ export class ChatStore {
       .run(replyMessage, nowIso(), agentId, triggerMessage);
   }
 
-  /** Claims taken but never completed — the work a restarted process must finish. */
-  pendingAgentReplies(): { agentId: string; triggerMessage: number; attempt: number }[] {
+  /**
+   * Claims taken but never completed — the work a restarted process must finish. Claims are opened
+   * when a trigger is accepted (not when its turn starts), so this is the authoritative list of replies
+   * the server still owes, including triggers that had not begun when the process died.
+   */
+  pendingAgentReplies(): { agentId: string; triggerMessage: number; attempt: number; requestId: string }[] {
     return (
-      this.stmt("SELECT agent_id, trigger_message, attempt FROM agent_replies WHERE reply_message = 0")
+      this.stmt("SELECT agent_id, trigger_message, attempt, request_id FROM agent_replies WHERE reply_message = 0")
         .all() as Row[]
     ).map((row) => ({
       agentId: text(row.agent_id),
       triggerMessage: Number(row.trigger_message),
       attempt: Number(row.attempt),
+      requestId: text(row.request_id),
     }));
   }
 

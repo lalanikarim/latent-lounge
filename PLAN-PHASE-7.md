@@ -14,6 +14,7 @@ shipping the exact risk the gate exists to close.
 | 7.3 | Tool-enabled agents: web fetch under the gate | 7.2 | done |
 | 7.4 | Moderation role + attachments | — | done |
 | 7.5 | Postgres / HA spike (research, go/no-go) | — | done — **no-go**, see [SPIKE-HA.md](SPIKE-HA.md) |
+| 7.6 | Crash-safe reply obligations (spike's P0) | 7.5 (found by the spike) | done |
 
 ---
 
@@ -177,8 +178,9 @@ to Postgres tomorrow and agents still could not fail over. Landed from the spike
 reuse (+40% fan-out throughput, +28% concurrent writes), bounded SSE queueing per subscriber (one client
 could previously grow server memory without limit), and the WAL startup race that killed a second process
 booted against the same `DATA_DIR`. The spike also found a correctness bug larger than HA itself — see
-`SPIKE-HA.md` §4, tracked as P0: reply claims are opened when a turn starts, so triggers queued in memory
-vanish on crash without surfacing anywhere.
+`SPIKE-HA.md` §4: reply claims were opened when a turn started, so triggers queued in memory vanished on
+crash without surfacing anywhere. **Closed as 7.6** — claims are now opened at accept time, before the
+response returns.
 
 ---
 
