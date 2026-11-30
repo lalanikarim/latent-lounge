@@ -47,6 +47,9 @@ export type ChatAction =
 
 /** Idempotent insert: replays and reconnect overlap must never duplicate a message. */
 function mergeMessages(existing: readonly Message[], incoming: readonly Message[]): Message[] {
+  // Later writes win per id. That matters beyond deduplication: when a moderator removes a message the
+  // refetch carries the same id with a tombstone body, and keeping the locally-held original would show
+  // content that has just been removed.
   const byId = new Map<number, Message>();
   for (const message of existing) byId.set(message.id, message);
   for (const message of incoming) byId.set(message.id, message);
@@ -115,6 +118,8 @@ export function visibleMessages(state: ChatState, conversationId: string): Messa
       authorName: item.authorName,
       body: item.body,
       replyTo: null,
+      removal: null,
+      attachments: [],
       createdAt: item.createdAt,
     }));
   return [...(state.messages[conversationId] ?? []), ...pending];

@@ -7,6 +7,7 @@ import {
   AgentTurn,
   AgentTokenRecord,
   ToolCallRecord,
+  type AttachmentRef,
   type AgentTurnInput,
   type AgentUsage,
   MemoryDocument,
@@ -65,6 +66,7 @@ function participantFrom(row: Row): Participant {
     displayName: text(row.display_name),
     avatarUrl: strOrNull(row.avatar_url),
     isAdmin: bool(row.is_admin),
+    isModerator: bool(row.is_moderator),
     trust: text(row.trust),
     createdAt: text(row.created_at),
   });
@@ -81,6 +83,14 @@ function conversationFrom(row: Row): Conversation {
   });
 }
 
+/**
+ * Rows straight from the append-only log carry no moderation or attachment state — those live in their
+ * own tables — so `hydrate` bolts them on. `removedBody` is what readers should show: a tombstone rather
+ * than the original text, since removal means "this content is out of the conversation", for clients and
+ * for agent context alike.
+ */
+export const REMOVED_BODY = "[removed by moderator]";
+
 function messageFrom(row: Row): Message {
   return Message.parse({
     id: Number(row.id),
@@ -90,6 +100,8 @@ function messageFrom(row: Row): Message {
     authorName: text(row.author_name),
     body: text(row.body),
     replyTo: numOrNull(row.reply_to),
+    removal: null,
+    attachments: [],
     createdAt: text(row.created_at),
   });
 }
@@ -168,6 +180,14 @@ export class ChatStore {
     const result = this.db
       .prepare("UPDATE participants SET is_admin = ? WHERE id = ?")
       .run(isAdmin ? 1 : 0, id);
+    if (result.changes === 0) throw new StoreError("not_found", `no participant ${id}`);
+  }
+
+  /** Moderation authority. Admins already have it implicitly; this grants it without full admin. */
+  setParticipantModerator(id: string, isModerator: boolean): void {
+    const result = this.db
+      .prepare("UPDATE participants SET is_moderator = ? WHERE id = ?")
+      .run(isModerator ? 1 : 0, id);
     if (result.changes === 0) throw new StoreError("not_found", `no participant ${id}`);
   }
 
@@ -289,11 +309,18 @@ export class ChatStore {
     authorId: string;
     body: string;
     replyTo?: number | null;
+    /** Attachment ids previously uploaded by this participant; each may serve exactly one message. */
+    attachments?: readonly string[];
   }): Message {
     const author = this.getParticipant(input.authorId);
     if (!author) throw new StoreError("not_found", `no participant ${input.authorId}`);
     if (!this.isMember(input.authorId, input.conversationId)) {
       throw new StoreError("forbidden", `${input.authorId} is not a member of ${input.conversationId}`);
+    }
+    // Enforced here rather than only at the HTTP edge: an agent posting through the runtime must hit the
+    // same wall as a browser, and there is exactly one place where messages are appended.
+    if (this.isMuted(input.authorId, input.conversationId)) {
+      throw new StoreError("forbidden", `${input.authorId} is muted in ${input.conversationId}`);
     }
     const created = this.db
       .prepare(
@@ -309,40 +336,222 @@ export class ChatStore {
         input.replyTo ?? null,
         nowIso(),
       );
-    const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(Number(created.lastInsertRowid)) as Row;
-    return messageFrom(row);
+    const messageId = Number(created.lastInsertRowid);
+    for (const attachmentId of input.attachments ?? []) {
+      this.linkAttachment(messageId, attachmentId, input.authorId);
+    }
+    const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(messageId) as Row;
+    return this.hydrate([messageFrom(row)])[0]!;
   }
 
   /** One message by id, if it still exists. */
   getMessage(id: number): Message | null {
     const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
-    return row ? messageFrom(row) : null;
+    return row === undefined ? null : this.hydrate([messageFrom(row)])[0]!;
   }
 
   /** Messages in one conversation with `id > after`, oldest first. */
   listMessages(conversationId: string, options: { after?: number; limit?: number } = {}): Message[] {
     const limit = Math.min(options.limit ?? 100, 500);
-    return (
+    const page = (
       this.db
         .prepare(
           `SELECT * FROM messages WHERE conversation_id = ? AND id > ? ORDER BY id ASC LIMIT ?`,
         )
         .all(conversationId, options.after ?? 0, limit) as Row[]
     ).map(messageFrom);
+    return this.hydrate(page);
   }
 
   /** Global log with `id > after`; the SSE catch-up read (SPEC §4). */
   listMessagesSince(after: number, limit = 200): Message[] {
-    return (
+    const page = (
       this.db
         .prepare("SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?")
         .all(after, Math.min(limit, 1000)) as Row[]
     ).map(messageFrom);
+    return this.hydrate(page);
   }
 
   latestMessageId(): number {
     const row = this.db.prepare("SELECT MAX(id) AS id FROM messages").get() as Row | undefined;
     return numOrNull(row?.id) ?? 0;
+  }
+
+  // ---- moderation -------------------------------------------------------------
+
+  /**
+   * Remove a message by overlay. The transcript row is untouched: the removal is attributable, can be
+   * undone, and "what was deleted" stays answerable — which is exactly why this is not an UPDATE.
+   */
+  removeMessage(input: { messageId: number; moderatorId: string; reason?: string }): Message {
+    if (!this.getMessage(input.messageId)) throw new StoreError("not_found", `no message ${input.messageId}`);
+    this.db
+      .prepare(
+        `INSERT INTO message_removals (message_id, removed_by, reason, removed_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (message_id) DO UPDATE SET removed_by = excluded.removed_by, reason = excluded.reason, removed_at = excluded.removed_at`,
+      )
+      .run(input.messageId, input.moderatorId, (input.reason ?? "").slice(0, 500), nowIso());
+    return this.getMessage(input.messageId)!;
+  }
+
+  /** Put a removed message back. Removal is a state, not a destruction. */
+  restoreMessage(messageId: number): Message {
+    if (!this.getMessage(messageId)) throw new StoreError("not_found", `no message ${messageId}`);
+    this.db.prepare("DELETE FROM message_removals WHERE message_id = ?").run(messageId);
+    return this.getMessage(messageId)!;
+  }
+
+  /** Mute: the participant stays in the room and keeps reading, but cannot post here. */
+  mute(conversationId: string, participantId: string): void {
+    if (!this.isMember(participantId, conversationId)) {
+      throw new StoreError("forbidden", `${participantId} is not a member of ${conversationId}`);
+    }
+    this.db
+      .prepare("UPDATE membership SET muted_at = ? WHERE conversation_id = ? AND participant_id = ?")
+      .run(nowIso(), conversationId, participantId);
+  }
+
+  unmute(conversationId: string, participantId: string): void {
+    this.db
+      .prepare("UPDATE membership SET muted_at = NULL WHERE conversation_id = ? AND participant_id = ?")
+      .run(conversationId, participantId);
+  }
+
+  isMuted(participantId: string, conversationId: string): boolean {
+    const row = this.db
+      .prepare("SELECT muted_at FROM membership WHERE conversation_id = ? AND participant_id = ?")
+      .get(conversationId, participantId) as Row | undefined;
+    return row?.muted_at !== null && row?.muted_at !== undefined;
+  }
+
+  /** Who is muted here, for the room's moderation surface. */
+  listMuted(conversationId: string): { participant: Participant; mutedAt: string }[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT p.*, m.muted_at FROM membership m JOIN participants p ON p.id = m.participant_id
+           WHERE m.conversation_id = ? AND m.muted_at IS NOT NULL ORDER BY m.muted_at`,
+        )
+        .all(conversationId) as Row[]
+    ).map((row) => ({ participant: participantFrom(row), mutedAt: text(row.muted_at) }));
+  }
+
+  renameConversation(conversationId: string, name: string): Conversation {
+    const trimmed = name.trim();
+    if (trimmed === "") throw new StoreError("invalid", "a room needs a name");
+    const result = this.db
+      .prepare("UPDATE conversations SET name = ? WHERE id = ? AND kind = 'room'")
+      .run(trimmed, conversationId);
+    if (result.changes === 0) throw new StoreError("not_found", `no room ${conversationId}`);
+    return this.getConversation(conversationId)!;
+  }
+
+  // ---- attachments ------------------------------------------------------------
+
+  /** Metadata for an uploaded blob. The bytes are written by the blob store before this is called. */
+  recordAttachment(input: { id: string; contentType: string; sizeBytes: number; uploadedBy: string }): void {
+    this.db
+      .prepare(
+        `INSERT INTO attachments (id, content_type, size_bytes, uploaded_by, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO NOTHING`,
+      )
+      .run(input.id, input.contentType, input.sizeBytes, input.uploadedBy, nowIso());
+  }
+
+  getAttachment(id: string): (AttachmentRef & { uploadedBy: string | null }) | null {
+    const row = this.db
+      .prepare("SELECT id, content_type, size_bytes, uploaded_by FROM attachments WHERE id = ?")
+      .get(id) as Row | undefined;
+    if (!row) return null;
+    return { id: text(row.id), contentType: text(row.content_type), sizeBytes: Number(row.size_bytes), uploadedBy: strOrNull(row.uploaded_by) };
+  }
+
+  /**
+   * Bind an upload to a message. Two rules, both there so uploads cannot turn into a public file host:
+   * you may only attach files you uploaded yourself, and one attachment serves exactly one message.
+   */
+  linkAttachment(messageId: number, attachmentId: string, uploaderId: string): void {
+    const attachment = this.getAttachment(attachmentId);
+    if (!attachment) throw new StoreError("not_found", `no attachment ${attachmentId}`);
+    if (attachment.uploadedBy !== uploaderId) {
+      throw new StoreError("forbidden", "attachments may only be used by the participant who uploaded them");
+    }
+    const existing = this.db
+      .prepare("SELECT message_id FROM message_attachments WHERE attachment_id = ?")
+      .get(attachmentId) as Row | undefined;
+    if (existing !== undefined) throw new StoreError("conflict", `attachment ${attachmentId} is already attached to a message`);
+    this.db.prepare("INSERT INTO message_attachments (message_id, attachment_id) VALUES (?, ?)").run(messageId, attachmentId);
+  }
+
+  /**
+   * Whether a participant may read a blob: whoever uploaded it, or a member of a conversation that
+   * references it. An upload nobody posted stays private to its uploader — that is what keeps the blob
+   * directory from becoming a file share behind a private chat.
+   */
+  canReadAttachment(attachmentId: string, participantId: string): boolean {
+    const attachment = this.getAttachment(attachmentId);
+    if (!attachment) return false;
+    if (attachment.uploadedBy === participantId) return true;
+    const row = this.db
+      .prepare(
+        `SELECT m.conversation_id FROM message_attachments ma
+         JOIN messages m ON m.id = ma.message_id
+         WHERE ma.attachment_id = ? LIMIT 1`,
+      )
+      .get(attachmentId) as Row | undefined;
+    return row !== undefined && this.isMember(participantId, text(row.conversation_id));
+  }
+
+  /** Attachments and removals for a page of messages, in two batched reads rather than one per row. */
+  private hydrate(messages: Message[]): Message[] {
+    if (messages.length === 0) return messages;
+    const ids = messages.map((message) => message.id);
+    const placeholders = ids.map(() => "?").join(",");
+
+    const removals = new Map<number, Message["removal"]>();
+    for (const row of this.db
+      .prepare(
+        `SELECT r.message_id, r.removed_by, r.reason, r.removed_at, COALESCE(p.display_name, '(former moderator)') AS moderator_name
+         FROM message_removals r LEFT JOIN participants p ON p.id = r.removed_by
+         WHERE r.message_id IN (${placeholders})`,
+      )
+      .all(...ids) as Row[]) {
+      removals.set(Number(row.message_id), {
+        removedBy: strOrNull(row.removed_by),
+        removedByName: text(row.moderator_name),
+        reason: text(row.reason),
+        removedAt: text(row.removed_at),
+      });
+    }
+
+    const attachments = new Map<number, AttachmentRef[]>();
+    for (const row of this.db
+      .prepare(
+        `SELECT ma.message_id, a.id, a.content_type, a.size_bytes
+         FROM message_attachments ma JOIN attachments a ON a.id = ma.attachment_id
+         WHERE ma.message_id IN (${placeholders}) ORDER BY a.id`,
+      )
+      .all(...ids) as Row[]) {
+      const list = attachments.get(Number(row.message_id)) ?? [];
+      list.push({ id: text(row.id), contentType: text(row.content_type), sizeBytes: Number(row.size_bytes) });
+      attachments.set(Number(row.message_id), list);
+    }
+
+    return messages.map((message) => {
+      const removal = removals.get(message.id) ?? null;
+      // A removed message reads as its tombstone. The original stays in the log — nothing is destroyed, and
+      // restoring brings it back — but a read path that still served the text would make removal cosmetic,
+      // which is exactly the guarantee people rely on when they ask for it.
+      return {
+        ...message,
+        body: removal === null ? message.body : REMOVED_BODY,
+        removal,
+        attachments: attachments.get(message.id) ?? [],
+      };
+    });
   }
 
   // ---- exactly-once intake ---------------------------------------------------

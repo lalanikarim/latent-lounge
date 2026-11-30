@@ -73,10 +73,26 @@ export function renderTurnPrompt(input: {
   authorName: string;
   authorKind: string;
   body: string;
+  /**
+   * Present when a moderator removed this message. The original text is not sent: removal means the
+   * content is out of the conversation, and quietly feeding it to a model would put it back through the
+   * only door that was just closed. The model is told plainly, so it neither speculates nor pretends the
+   * message was empty.
+   */
+  removedBy?: string | undefined;
+  /** Files attached to the message. Agents get the reference, not the bytes — there is no vision path yet. */
+  attachments?: readonly { id: string; contentType: string; sizeBytes: number }[];
 }): string {
+  const body =
+    input.removedBy === undefined
+      ? escapePromptText(input.body)
+      : `[this message was removed by ${escapePromptAttribute(input.removedBy)} — its content is no longer part of the conversation]`;
+  const files = (input.attachments ?? [])
+    .map((file) => `<attachment id="${escapePromptAttribute(file.id)}" type="${escapePromptAttribute(file.contentType)}" bytes="${file.sizeBytes}" />`)
+    .join("\n");
   const frame = `<chat room="${escapePromptAttribute(input.roomName)}" id="${input.roomId}">
 <message author="${escapePromptAttribute(input.authorName)}" kind="${escapePromptAttribute(input.authorKind)}"><untrusted>
-${escapePromptText(input.body)}
+${body}${files === "" ? "" : `\n${files}`}
 </untrusted></message>
 </chat>`;
   return input.memoryBlock === "" ? frame : `${input.memoryBlock}\n\n${frame}`;
@@ -372,6 +388,8 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
         authorName: trigger.authorName,
         authorKind: trigger.authorKind,
         body: trigger.body,
+        ...(trigger.removal == null ? {} : { removedBy: trigger.removal.removedByName }),
+        ...(trigger.attachments.length > 0 ? { attachments: trigger.attachments } : {}),
       });
 
       // Provenance for the turn, twice over: durably as structured data on the transcript entry, and

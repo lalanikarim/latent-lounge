@@ -94,6 +94,30 @@ describe("chat reducer", () => {
     expect(state.pending[0]?.failed).toBe("boom");
   });
 
+  it("lets a refetched tombstone replace the text it redacts", () => {
+    // Same id, different body: the server is authoritative, so keeping the locally-held original after a
+    // moderator removed it would keep showing removed content.
+    let state = chatReducer(initialChatState, { type: "history loaded", conversationId: "conv-1", messages: [message({ id: 4, body: "the secret" })] });
+    state = chatReducer(state, {
+      type: "history loaded",
+      conversationId: "conv-1",
+      messages: [message({ id: 4, body: "[removed by moderator]", removal: { removedBy: "p-mod", removedByName: "Mod", reason: "leaked a key", removedAt: "" } })],
+    });
+    const [only] = state.messages["conv-1"] ?? [];
+    expect(only?.body).toBe("[removed by moderator]");
+    expect(only?.removal?.removedByName).toBe("Mod");
+  });
+
+  it("keeps a restored message's original text after a refetch", () => {
+    let state = chatReducer(initialChatState, {
+      type: "history loaded",
+      conversationId: "conv-1",
+      messages: [message({ id: 4, body: "[removed by moderator]", removal: { removedBy: null, removedByName: "Mod", reason: "", removedAt: "" } })],
+    });
+    state = chatReducer(state, { type: "history loaded", conversationId: "conv-1", messages: [message({ id: 4, body: "back again", removal: null })] });
+    expect(state.messages["conv-1"]?.[0]?.body).toBe("back again");
+  });
+
   it("sorts conversations by title for a stable sidebar", () => {
     const state = chatReducer(initialChatState, {
       type: "conversations loaded",

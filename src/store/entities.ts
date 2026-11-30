@@ -15,6 +15,11 @@ export const Participant = z.object({
   displayName: z.string().min(1),
   avatarUrl: z.string().nullable(),
   isAdmin: z.boolean(),
+  /**
+   * Authority layered on top of an existing participant, not a new kind: moderators can remove
+   * messages and mute within a room, but they do not manage agents or read memory.
+   */
+  isModerator: z.boolean().default(false),
   trust: TrustLevel,
   createdAt: z.string(),
 });
@@ -35,6 +40,24 @@ export const Conversation = z.object({
 });
 export type Conversation = z.infer<typeof Conversation>;
 
+/** An uploaded file, as referenced from a message. The bytes live on disk under `DATA_DIR/blobs`. */
+export const AttachmentRef = z.object({
+  /** Content hash the server computed (`sha256:<hex>`), so it doubles as an integrity check. */
+  id: z.string(),
+  contentType: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+});
+export type AttachmentRef = z.infer<typeof AttachmentRef>;
+
+/** A moderation overlay on a message. The underlying row is never rewritten. */
+export const MessageRemoval = z.object({
+  removedBy: z.string().nullable(),
+  removedByName: z.string(),
+  reason: z.string(),
+  removedAt: z.string(),
+});
+export type MessageRemoval = z.infer<typeof MessageRemoval>;
+
 export const Message = z.object({
   /** Global monotonic id — also the SSE cursor (SPEC §4). */
   id: z.number().int().nonnegative(),
@@ -46,6 +69,14 @@ export const Message = z.object({
   body: z.string(),
   replyTo: z.number().int().nullable(),
   createdAt: z.string(),
+  /**
+   * Set when a moderator removed the message. Removal is an overlay because `messages` is append-only by
+   * trigger, and that is the point: history stays intact, the removal is attributable and reversible, and
+   * "what was deleted" remains answerable. Readers — clients and agent context alike — show the tombstone
+   * instead of the body.
+   */
+  removal: MessageRemoval.nullable().default(null),
+  attachments: z.array(AttachmentRef).default([]),
 });
 export type Message = z.infer<typeof Message>;
 

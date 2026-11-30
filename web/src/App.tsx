@@ -4,6 +4,8 @@ import { ConversationView } from "./components/ConversationView.tsx";
 import { LoginScreen } from "./components/LoginScreen.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { useChatStream } from "./hooks/useChatStream.ts";
+import type { Message } from "./api/types.ts";
+import type { StreamConversationEvent } from "./api/notices.ts";
 import { chatReducer, initialChatState, visibleMessages, type PendingMessage } from "./state/chat.ts";
 import { useSession } from "./state/session.tsx";
 
@@ -16,6 +18,12 @@ export function App(): JSX.Element {
   /** Bumped by server notices so the admin's approval queue reloads itself. */
   const [approvalsTick, setApprovalsTick] = useState(0);
   const noticeWasSeen = useCallback(() => setApprovalsTick((tick) => tick + 1), []);
+  /** Transient message about a moderation action, shown as a toast. */
+  const [flash, setFlash] = useState<string | null>(null);
+  const say = useCallback((message: string) => {
+    setFlash(message);
+    window.setTimeout(() => setFlash((current) => (current === message ? null : current)), 4000);
+  }, []);
   /** Newest message id the user has looked at, per conversation. */
   const [lastSeen, setLastSeen] = useState<Record<string, number>>({});
 
@@ -42,7 +50,9 @@ export function App(): JSX.Element {
     };
   }, [api, me, refreshToken]);
 
-  // Backfill the log for whichever conversation is open; SSE covers everything else.
+  // Backfill the log for whichever conversation is open; SSE covers everything else. Bumped by
+  // moderation events so a tombstone replaces the text it redacts without a page refresh.
+  const [historyTick, setHistoryTick] = useState(0);
   useEffect(() => {
     if (me === null || selectedId === null) return;
     let cancelled = false;
@@ -55,7 +65,7 @@ export function App(): JSX.Element {
     return () => {
       cancelled = true;
     };
-  }, [api, me, selectedId]);
+  }, [api, me, selectedId, historyTick]);
 
   useChatStream({
     after: 0,
@@ -64,6 +74,16 @@ export function App(): JSX.Element {
     // Notices are cursorless nudges: the right reaction is "reload what you are showing". Stable,
     // because a new identity here would tear down and reconnect the event stream.
     onNotice: noticeWasSeen,
+    // Moderation changes are nudges too: reload the conversation they touched, and reload the list of
+    // conversations when a room was renamed (the title lives there, not in the log).
+    onConversationEvent: useCallback((event: StreamConversationEvent) => {
+      // Removals and restores change the transcript on screen; renames, new rooms, and mute changes all
+      // change the conversation list itself (titles and the `muted` flag live there, not in the log).
+      setHistoryTick((tick) => tick + 1);
+      if (event.type === "room_renamed" || event.type === "room_created" || event.type === "participant_muted" || event.type === "participant_unmuted") {
+        setRefreshToken((token) => token + 1);
+      }
+    }, []),
   });
 
   // Opening a conversation reads it; anything newer elsewhere stays badged.
@@ -88,7 +108,7 @@ export function App(): JSX.Element {
   }, []);
 
   const send = useCallback(
-    async (body: string): Promise<void> => {
+    async (body: string, attachments: string[] = []): Promise<void> => {
       if (me === null || selectedId === null) return;
       const pending: PendingMessage = {
         tempId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -100,7 +120,7 @@ export function App(): JSX.Element {
       };
       dispatch({ type: "pending added", pending });
       try {
-        const { message } = await api.send(selectedId, body);
+        const { message } = await api.send(selectedId, body, undefined, attachments.length > 0 ? attachments : undefined);
         dispatch({ type: "message received", message });
         dispatch({ type: "pending settled", tempId: pending.tempId });
       } catch (cause) {
@@ -109,6 +129,76 @@ export function App(): JSX.Element {
     },
     [api, me, selectedId],
   );
+
+  const removeMessage = useCallback(
+    async (message: Message): Promise<void> => {
+      const reason = window.prompt("Remove this message? Optionally tell people why:", "") ?? "";
+      try {
+        await api.removeMessage(message.id, reason.trim());
+        setHistoryTick((tick) => tick + 1);
+        say("Message removed.");
+      } catch (cause) {
+        say(cause instanceof Error ? cause.message : "could not remove message");
+      }
+    },
+    [api, say],
+  );
+
+  const restoreMessage = useCallback(
+    async (message: Message): Promise<void> => {
+      try {
+        await api.restoreMessage(message.id);
+        setHistoryTick((tick) => tick + 1);
+        say("Message restored.");
+      } catch (cause) {
+        say(cause instanceof Error ? cause.message : "could not restore message");
+      }
+    },
+    [api, say],
+  );
+
+  const renameRoom = useCallback(
+    async (name: string): Promise<void> => {
+      if (selectedId === null) return;
+      try {
+        await api.renameRoom(selectedId, name);
+        setRefreshToken((token) => token + 1);
+      } catch (cause) {
+        say(cause instanceof Error ? cause.message : "could not rename room");
+      }
+    },
+    [api, selectedId, say],
+  );
+
+  const muteInRoom = useCallback(
+    async (participantId: string): Promise<void> => {
+      if (selectedId === null) return;
+      try {
+        await api.muteMember(selectedId, participantId);
+        setHistoryTick((tick) => tick + 1);
+        setRefreshToken((token) => token + 1);
+      } catch (cause) {
+        say(cause instanceof Error ? cause.message : "could not mute");
+      }
+    },
+    [api, selectedId, say],
+  );
+
+  const unmuteInRoom = useCallback(
+    async (participantId: string): Promise<void> => {
+      if (selectedId === null) return;
+      try {
+        await api.unmuteMember(selectedId, participantId);
+        setHistoryTick((tick) => tick + 1);
+        setRefreshToken((token) => token + 1);
+      } catch (cause) {
+        say(cause instanceof Error ? cause.message : "could not unmute");
+      }
+    },
+    [api, selectedId, say],
+  );
+
+  const canModerate = me !== null && (me.isModerator === true || me.isAdmin === true);
 
   const conversations = useMemo(() => state.conversations, [state.conversations]);
   const selected = conversations.find((conversation) => conversation.id === selectedId);
@@ -133,10 +223,28 @@ export function App(): JSX.Element {
         onChanged={() => setRefreshToken((token) => token + 1)}
       />
 
+      {flash !== null ? (
+        <div role="status" className="pointer-events-none fixed bottom-4 right-4 z-50 rounded-lg border border-line bg-surface-raised px-3 py-2 text-xs shadow-lg">
+          {flash}
+        </div>
+      ) : null}
+
       {view === "admin" ? (
-        <AdminPanel approvalsTick={approvalsTick} />
+        <AdminPanel approvalsTick={approvalsTick} onModeratorChanged={() => setRefreshToken((token) => token + 1)} />
       ) : (
-        <ConversationView api={api} conversation={selected} messages={messages} me={me} onSend={send} />
+        <ConversationView
+          api={api}
+          conversation={selected}
+          messages={messages}
+          me={me}
+          onSend={send}
+          canModerate={canModerate}
+          onRemoveMessage={(message) => void removeMessage(message)}
+          onRestoreMessage={(message) => void restoreMessage(message)}
+          onRename={(name) => void renameRoom(name)}
+          onMute={(participantId) => void muteInRoom(participantId)}
+          onUnmute={(participantId) => void unmuteInRoom(participantId)}
+        />
       )}
     </div>
   );

@@ -10,6 +10,7 @@ import type { ServerType } from "@hono/node-server";
 import { approvalRequiredTools, loadConfig, type Config } from "./config.ts";
 import { createApp } from "./http/app.ts";
 import { MessageBus } from "./http/bus.ts";
+import { BlobStore, DEFAULT_BLOB_LIMITS } from "./http/blobs.ts";
 import { SessionTokens } from "./http/auth.ts";
 import { ChatStore, migrate, openStoreDatabase } from "./store/index.ts";
 import { createAgentRuntime, type AgentRuntime } from "./agent/runtime.ts";
@@ -68,9 +69,15 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
   // Serve the compiled UI from the API origin when it has been built; otherwise run API-only and
   // let the Vite dev server (or a CDN) handle the client.
   const staticRoot = config.WEB_DIST ?? defaultWebDist();
+  // Attachments live beside the database so one DATA_DIR is the whole backup unit.
+  const blobs = new BlobStore(path.join(config.DATA_DIR, "blobs"), {
+    maxBytes: config.ATTACHMENT_MAX_BYTES,
+    allowedTypes: DEFAULT_BLOB_LIMITS.allowedTypes,
+  });
   const app = createApp({
     store,
     bus,
+    blobs,
     tokens: new SessionTokens(sessionSecret),
     config,
     adminParticipantId,

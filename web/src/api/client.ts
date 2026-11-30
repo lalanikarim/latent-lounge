@@ -1,7 +1,7 @@
 // Thin typed fetch wrapper. The guest session rides an HttpOnly cookie, so every request is sent
 // with `credentials: "include"`; admin calls additionally carry the shared bearer token, which the
 // server checks before the cookie and resolves to the admin participant.
-import type { AgentTokenRecord, ApprovalRecord, Agent, AgentConfig, Conversation, MemoryView, Message, Participant, Room } from "./types.ts";
+import type { AgentTokenRecord, ApprovalRecord, Attachment, Agent, AgentConfig, Conversation, MemoryView, Message, Participant, Room } from "./types.ts";
 
 export class ApiError extends Error {
   constructor(
@@ -76,11 +76,50 @@ export function createApiClient(options: ClientOptions = {}) {
     conversations: async () => (await request<{ conversations: Conversation[] }>("/conversations")).conversations,
     messages: async (conversationId: string, after = 0) =>
       (await request<{ messages: Message[] }>(`/conversations/${conversationId}/messages?after=${after}`)).messages,
-    send: (conversationId: string, body: string, replyTo?: number) =>
+    send: (conversationId: string, body: string, replyTo?: number, attachments?: string[]) =>
       request<{ message: Message }>("/messages", {
         method: "POST",
-        body: JSON.stringify({ conversationId, body, ...(replyTo === undefined ? {} : { replyTo }) }),
+        body: JSON.stringify({
+          conversationId,
+          body,
+          ...(replyTo === undefined ? {} : { replyTo }),
+          ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
+        }),
       }),
+
+    /**
+     * Upload one file and get back the id to attach to a message. Raw bytes rather than multipart: there is
+     * nothing to frame, and the server decides the content type from the bytes anyway.
+     */
+    uploadAttachment: async (file: File | Blob, contentType?: string) => {
+      const response = await fetch(`${base}/attachments`, {
+        method: "POST",
+        headers: { "content-type": contentType ?? ((file instanceof File ? file.type : "") || "application/octet-stream") },
+        body: file,
+        credentials: "include",
+      });
+      if (!response.ok) throw new ApiError(response.status, (await readError(response)) ?? `upload failed (${response.status})`);
+      return ((await response.json()) as { attachment: Attachment }).attachment;
+    },
+    // ---- moderation -------------------------------------------------------
+    setModerator: async (participantId: string, moderator: boolean) =>
+      (await request<{ participant: Participant }>(`/participants/${participantId}/moderator`, {
+        method: "PATCH",
+        body: JSON.stringify({ moderator }),
+        admin: true,
+      })).participant,
+    removeMessage: (messageId: number, reason = "") =>
+      request<{ message: Message }>(`/messages/${messageId}/removal`, { method: "POST", body: JSON.stringify({ reason }) }),
+    restoreMessage: (messageId: number) => request<{ message: Message }>(`/messages/${messageId}/removal`, { method: "DELETE" }),
+    muteMember: (roomId: string, participantId: string) =>
+      request<{ ok: boolean }>(`/rooms/${roomId}/mutes`, { method: "POST", body: JSON.stringify({ participantId }) }),
+    unmuteMember: (roomId: string, participantId: string) =>
+      request<{ ok: boolean }>(`/rooms/${roomId}/mutes`, { method: "DELETE", body: JSON.stringify({ participantId }) }),
+    roomModeration: async (roomId: string) =>
+      (await request<{ muted: { participantId: string; displayName: string; mutedAt: string }[]; canModerate: boolean }>(`/rooms/${roomId}/moderation`)).muted,
+    renameRoom: (roomId: string, name: string) =>
+      request<{ room: Room }>(`/rooms/${roomId}`, { method: "PATCH", body: JSON.stringify({ name }) }),
+
     openDm: async (participantId: string) =>
       (await request<{ conversation: Conversation }>("/dms", { method: "POST", body: JSON.stringify({ participantId }) })).conversation,
 

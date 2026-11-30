@@ -23,6 +23,7 @@ import {
   requirePrincipal,
   sessionCookie,
 } from "./auth.ts";
+import { BlobRefused, type BlobStore } from "./blobs.ts";
 
 export type AppDeps = {
   store: ChatStore;
@@ -38,6 +39,11 @@ export type AppDeps = {
    * (so session cookies stay first-party) and unknown non-API GETs fall back to the app shell.
    */
   staticRoot?: string | undefined;
+  /**
+   * Attachment storage. When absent, uploads are refused outright rather than written somewhere nobody
+   * configured — a chat server should not acquire a file host by accident.
+   */
+  blobs?: BlobStore | undefined;
   /**
    * Delivery of an approval decision into the agent runtime. Absent when the server runs without
    * durable agents, in which case the queue is readable but answering it would be meaningless.
@@ -62,6 +68,8 @@ export const API_PATHS = [
   "/conversations",
   "/messages",
   "/dms",
+  "/attachments",
+  "/approvals",
   "/agents",
   "/stream",
   "/models",
@@ -107,17 +115,26 @@ const MessageBody = z.object({
   conversationId: z.string().min(1),
   body: z.string().trim().min(1).max(4000),
   replyTo: z.coerce.number().int().positive().optional(),
+  /** Ids from POST /attachments. The per-message cap is the configured one, enforced in the route. */
+  attachments: z.array(z.string().min(1).max(128)).max(20).default([]),
 });
+
+const ModeratorBody = z.object({ moderator: z.boolean() });
+const RemovalBody = z.object({ reason: z.string().trim().max(500).default("") });
+const RenameBody = z.object({ name: z.string().trim().min(1).max(80) });
 
 const PAGE_LIMIT = z.coerce.number().int().min(1).max(500).default(100);
 
 /** Wire the store's typed errors onto HTTP statuses. */
 function toHttp(error: unknown): HttpError {
+  // An upload that is not an allowed type is the client's mistake, not the server's.
+  if (error instanceof BlobRefused) return new HttpError(415, error.reason);
   if (error instanceof HttpError) return error;
   if (error instanceof StoreError) {
     if (error.code === "forbidden") return new HttpError(403, error.message);
     if (error.code === "not_found") return new HttpError(404, error.message);
     if (error.code === "invalid") return new HttpError(422, error.message);
+    if (error.code === "conflict") return new HttpError(409, error.message);
     return new HttpError(500, error.message);
   }
   return new HttpError(500, error instanceof Error ? error.message : "internal error");
@@ -250,11 +267,15 @@ export function createApp(deps: AppDeps): Hono {
   app.get("/participants", (c) => {
     principal(c);
     return c.json({
+      // Roles are included deliberately. Who moderates is as public as who speaks in a room, and the
+      // admin's People view cannot offer a toggle for a flag it cannot read.
       participants: store.listParticipants().map((p) => ({
         id: p.id,
         kind: p.kind,
         displayName: p.displayName,
         avatarUrl: p.avatarUrl,
+        isModerator: p.isModerator,
+        isAdmin: p.isAdmin,
       })),
     });
   });
@@ -278,7 +299,11 @@ export function createApp(deps: AppDeps): Hono {
     const who = principal(c);
     enforce(writeLimit, `room:${who.participantId}`);
     const body = await parseBody(c, RoomBody, config.MAX_BODY_BYTES);
-    return c.json({ room: store.createRoom({ name: body.name, createdBy: who.participantId }) }, 201);
+    const room = store.createRoom({ name: body.name, createdBy: who.participantId });
+    // `body.name` rather than `room.name`: the conversation record types its name as nullable because a
+    // DM has none, and a room always does.
+    bus.publishConversationEvent({ type: "room_created", conversationId: room.id, name: body.name });
+    return c.json({ room }, 201);
   });
 
   app.post("/rooms/:id/join", (c) => {
@@ -333,6 +358,111 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({ ok: true });
   });
 
+  // ---- moderation -------------------------------------------------------------
+
+  /**
+   * Moderation authority, granted by an admin. A moderator may remove messages and mute people in rooms;
+   * they do not manage agents, read memory, or issue credentials — the point of the role is that a busy
+   * room needs hygiene delegated without the whole server being delegated.
+   */
+  app.patch("/participants/:id/moderator", async (c) => {
+    requireAdmin(c, auth());
+    const body = await parseBody(c, ModeratorBody, config.MAX_BODY_BYTES);
+    const target = c.req.param("id");
+    if (!store.getParticipant(target)) throw new HttpError(404, "no such participant");
+    store.setParticipantModerator(target, body.moderator);
+    return c.json({ participant: store.getParticipant(target) });
+  });
+
+  /** Remove a message. The transcript row survives; the removal is the overlay, and it is reversible. */
+  app.post("/messages/:id/removal", async (c) => {
+    const who = requireModerator(c, auth());
+    const messageId = Number(c.req.param("id"));
+    if (!Number.isInteger(messageId) || messageId <= 0) throw new HttpError(404, "no such message");
+    const body = await parseBody(c, RemovalBody, config.MAX_BODY_BYTES);
+    let removed;
+    try {
+      removed = store.removeMessage({ messageId, moderatorId: who.participantId, reason: body.reason });
+    } catch (error) {
+      throw toHttp(error);
+    }
+    bus.publishConversationEvent({
+      type: "message_removed",
+      conversationId: removed.conversationId,
+      messageId,
+      removedByName: store.getParticipant(who.participantId)?.displayName ?? "a moderator",
+      reason: body.reason,
+    });
+    return c.json({ message: removed });
+  });
+
+  app.delete("/messages/:id/removal", (c) => {
+    const who = requireModerator(c, auth());
+    const messageId = Number(c.req.param("id"));
+    if (!Number.isInteger(messageId) || messageId <= 0) throw new HttpError(404, "no such message");
+    let restored;
+    try {
+      restored = store.restoreMessage(messageId);
+    } catch (error) {
+      throw toHttp(error);
+    }
+    bus.publishConversationEvent({ type: "message_restored", conversationId: restored.conversationId, messageId });
+    return c.json({ message: restored, by: who.participantId });
+  });
+
+  /** Muting keeps the participant in the room and able to read. It removes the microphone, not the seat. */
+  app.post("/rooms/:id/mutes", async (c) => {
+    const who = requireModerator(c, auth());
+    const roomId = c.req.param("id");
+    if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
+    const body = await parseBody(c, MembershipBody, config.MAX_BODY_BYTES);
+    if (!store.isMember(body.participantId, roomId)) throw new HttpError(404, "that participant is not in this room");
+    if (body.participantId === who.participantId) throw new HttpError(422, "a moderator cannot mute themselves here");
+    store.mute(roomId, body.participantId);
+    bus.publishConversationEvent({ type: "participant_muted", conversationId: roomId, participantId: body.participantId });
+    return c.json({ ok: true }, 201);
+  });
+
+  app.delete("/rooms/:id/mutes", async (c) => {
+    requireModerator(c, auth());
+    const roomId = c.req.param("id");
+    if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
+    const body = await parseBody(c, MembershipBody, config.MAX_BODY_BYTES);
+    store.unmute(roomId, body.participantId);
+    bus.publishConversationEvent({ type: "participant_unmuted", conversationId: roomId, participantId: body.participantId });
+    return c.json({ ok: true });
+  });
+
+  /** Who is muted here — moderation state, so moderators and admins only. */
+  app.get("/rooms/:id/moderation", (c) => {
+    const who = requireModerator(c, auth());
+    const roomId = c.req.param("id");
+    if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
+    return c.json({
+      muted: store.listMuted(roomId).map((entry) => ({
+        participantId: entry.participant.id,
+        displayName: entry.participant.displayName,
+        mutedAt: entry.mutedAt,
+      })),
+      canModerate: who.isAdmin || who.isModerator,
+    });
+  });
+
+  /** Renaming a room is moderation hygiene: titles drift, and people need to find the room again. */
+  app.patch("/rooms/:id", async (c) => {
+    requireModerator(c, auth());
+    const roomId = c.req.param("id");
+    const body = await parseBody(c, RenameBody, config.MAX_BODY_BYTES);
+    let renamed;
+    try {
+      renamed = store.renameConversation(roomId, body.name);
+    } catch (error) {
+      throw toHttp(error);
+    }
+    bus.publishConversationEvent({ type: "room_renamed", conversationId: roomId, name: renamed.name ?? "" });
+    return c.json({ room: renamed });
+  });
+
   // ---- conversations & messages ----------------------------------------------
 
   /** Conversations the caller belongs to, titled and with the DM peer resolved for display. */
@@ -340,8 +470,9 @@ export function createApp(deps: AppDeps): Hono {
     const who = principal(c);
     return c.json({
       conversations: store.listConversationsFor(who.participantId).map((conversation) => {
+        const muted = store.isMuted(who.participantId, conversation.id);
         if (conversation.kind === "room") {
-          return { id: conversation.id, kind: conversation.kind, title: conversation.name ?? "room", peer: null, createdAt: conversation.createdAt };
+          return { id: conversation.id, kind: conversation.kind, title: conversation.name ?? "room", peer: null, muted, createdAt: conversation.createdAt };
         }
         const peer = store.membersOf(conversation.id).find((member) => member.id !== who.participantId) ?? null;
         return {
@@ -350,6 +481,7 @@ export function createApp(deps: AppDeps): Hono {
           // Plain display name: the sidebar already groups DMs separately, so no sigil prefix.
           title: peer ? peer.displayName : "direct message",
           peer: peer === null ? null : { id: peer.id, kind: peer.kind, displayName: peer.displayName, avatarUrl: peer.avatarUrl },
+          muted,
           createdAt: conversation.createdAt,
         };
       }),
@@ -372,11 +504,15 @@ export function createApp(deps: AppDeps): Hono {
     const who = principal(c);
     enforce(messageLimit, who.participantId);
     const body = await parseBody(c, MessageBody, config.MAX_BODY_BYTES);
+    if (body.attachments.length > config.ATTACHMENTS_PER_MESSAGE) {
+      throw new HttpError(422, `at most ${config.ATTACHMENTS_PER_MESSAGE} attachments per message`);
+    }
     const message = store.postMessage({
       conversationId: body.conversationId,
       authorId: who.participantId,
       body: body.body,
       ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }),
+      ...(body.attachments.length > 0 ? { attachments: body.attachments } : {}),
     });
     bus.publish(message);
     return c.json({ message }, 201);
@@ -398,6 +534,56 @@ export function createApp(deps: AppDeps): Hono {
     }
     if (who.isAgent && other.trust === "low") throw new HttpError(403, "agents cannot DM guests");
     return c.json({ conversation: store.getOrCreateDm(who.participantId, other.id) }, 201);
+  });
+
+  // ---- attachments ------------------------------------------------------------
+
+  /**
+   * Upload a file. The body is the raw bytes — one request per file, no multipart framing to parse — and
+   * what comes back is an id to reference from POST /messages. Content type is decided by sniffing the
+   * bytes; the declared type only helps tell text from binary, never overrides a real signature.
+   */
+  app.post("/attachments", async (c) => {
+    const who = principal(c);
+    enforce(writeLimit, `upload:${who.participantId}`);
+    if (!deps.blobs) throw new HttpError(503, "attachments are not enabled on this server");
+    const declared = c.req.header("content-type") ?? undefined;
+    const bytes = new Uint8Array(await readCappedBytes(c.req.raw, config.ATTACHMENT_MAX_BYTES));
+    let stored;
+    try {
+      stored = await deps.blobs.put(bytes, declared);
+    } catch (error) {
+      throw toHttp(error);
+    }
+    store.recordAttachment({ id: stored.id, contentType: stored.contentType, sizeBytes: stored.sizeBytes, uploadedBy: who.participantId });
+    return c.json({ attachment: { id: stored.id, contentType: stored.contentType, sizeBytes: stored.sizeBytes } }, 201);
+  });
+
+  /**
+   * Read a blob. Authorization is membership in the conversation that references it (or being the
+   * uploader) — otherwise an id would be all you need, and this server would be a public file host with
+   * a chat front end.
+   */
+  app.get("/attachments/:id", async (c) => {
+    const who = principal(c);
+    const id = c.req.param("id");
+    if (!deps.blobs) throw new HttpError(503, "attachments are not enabled on this server");
+    if (!store.getAttachment(id)) throw new HttpError(404, "no such attachment");
+    if (!store.canReadAttachment(id, who.participantId)) throw new HttpError(403, "not a member of the conversation this file belongs to");
+    const bytes = await deps.blobs.get(id);
+    if (bytes === null) throw new HttpError(410, "the stored file is missing");
+    const record = store.getAttachment(id)!;
+    // Downloads get the attachment disposition and a nosniff-following cache key: same-origin, but an
+    // uploaded HTML or SVG must never execute because somebody pasted its URL.
+    return new Response(Buffer.from(bytes), {
+      headers: {
+        "content-type": record.contentType,
+        "content-length": String(record.sizeBytes),
+        "content-disposition": `inline; filename="${encodeURIComponent(id.slice(-16))}"`,
+        "x-content-type-options": "nosniff",
+        "cache-control": "private, max-age=86400, immutable",
+      },
+    });
   });
 
   // ---- agents (admin only) ----------------------------------------------------
@@ -646,6 +832,15 @@ export function createApp(deps: AppDeps): Hono {
           if (canSee(message)) send("message", message);
         }
 
+        // Moderation changes are for the people in that conversation, and nobody else: a removal should
+        // not announce itself server-wide.
+        const unsubscribeConversationEvents = bus.subscribeConversationEvents((event) => {
+          // Membership-scoped, except for the announcement that a room exists — there are no members
+          // to filter by yet, and joining is open to anyone who can see the browser.
+          if (event.type !== "room_created" && !store.isMember(who.participantId, event.conversationId)) return;
+          send("conversation", event);
+        });
+
         // Approval requests are an admin concern; other clients get no notice of them.
         const unsubscribeNotices = who.isAdmin
           ? bus.subscribeNotices((notice) => {
@@ -674,6 +869,7 @@ export function createApp(deps: AppDeps): Hono {
           activeStreams = Math.max(0, activeStreams - 1);
           unsubscribe();
           unsubscribeNotices?.();
+          unsubscribeConversationEvents();
           clearInterval(heartbeat);
         };
         c.req.raw.signal.addEventListener("abort", cleanup, { once: true });
@@ -736,6 +932,50 @@ function requireAdmin(c: Context, deps: AuthDeps): Principal {
   const who = requirePrincipal(c, deps);
   if (!who.isAdmin) throw new HttpError(403, "admin access required");
   return who;
+}
+
+/**
+ * Moderation authority: admins implicitly, moderators explicitly. Agents are excluded by construction —
+ * `isModerator` is never set for an agent credential, so a compromised agent cannot delete the record of
+ * what it said.
+ */
+function requireModerator(c: Context, deps: AuthDeps): Principal {
+  const who = requirePrincipal(c, deps);
+  if (!who.isAdmin && !who.isModerator) throw new HttpError(403, "moderator access required");
+  return who;
+}
+
+/**
+ * Binary twin of `readCappedBody`: same two-stage ceiling (declared length first, then the running total),
+ * because an upload is exactly the case where a client may lie about — or omit — Content-Length.
+ */
+async function readCappedBytes(request: Request, maxBytes: number): Promise<ArrayBuffer> {
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) throw new HttpError(413, `upload exceeds ${maxBytes} bytes`);
+  if (!request.body) return new ArrayBuffer(0);
+  // Typed as a byte stream explicitly: `Request.body` arrives as `ReadableStream<Uint8Array>` in one
+  // lib and `ReadableStream<any>` in another, and the difference shows up as lost inference below.
+  const reader = (request.body as ReadableStream<Uint8Array<ArrayBuffer>>).getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    const value = chunk.value;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new HttpError(413, `upload exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged.buffer;
 }
 
 /**

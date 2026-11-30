@@ -53,6 +53,11 @@ const EnvSchema = z.object({
    * refuses the call — this only decides how long a parked call can hold its agent's queue.
    */
   APPROVAL_TIMEOUT_MINUTES: z.coerce.number().int().min(1).max(7 * 24 * 60).default(60),
+  /** Largest attachment the server will accept. Upload bodies are exempt from MAX_BODY_BYTES, which is sized for JSON. */
+  ATTACHMENT_MAX_BYTES: z.coerce.number().int().min(1024).max(25 * 1_048_576).default(5 * 1_048_576),
+  /** How many files one message may carry. */
+  ATTACHMENTS_PER_MESSAGE: z.coerce.number().int().min(1).max(20).default(4),
+
   /** Wall-clock ceiling for one web fetch, redirects included. */
   FETCH_TIMEOUT_MS: z.coerce.number().int().min(250).max(60_000).default(10_000),
   /** Bytes a single response may deliver before the fetcher hangs up. */
