@@ -8,9 +8,10 @@ crash-resilient agent sessions.
 
 ## Status
 
-**Phases 0–4 complete.** Chat API + SSE are merged, LLM participants reply in
-rooms through durable sessions that survive `SIGKILL`, and they carry per-room
-scratchpads plus a distilled long-term memory. The web UI (Phase 5) is next. See [SPEC.md](SPEC.md) for the
+**Phases 0–5 complete.** Chat API + SSE, LLM participants that reply in rooms
+through durable sessions surviving `SIGKILL`, per-room scratchpads plus distilled
+long-term memory, and a web client for chatting, managing LLM users, and inspecting
+their memory. See [SPEC.md](SPEC.md) for the
 target and [PLAN.md](PLAN.md) for the build order and per-phase gates.
 
 ## What it is
@@ -39,9 +40,29 @@ cp .env.example .env   # optional; every value has a default
 npm run dev        # start the chat API on 127.0.0.1:8787 from TypeScript
 npm test           # vitest
 npm run typecheck  # tsc --noEmit (strict)
-npm run lint       # eslint
+npm run lint       # eslint (server + web)
 npm run build      # emit dist/
 ```
+
+### Web client
+
+The UI lives in `web/` (React + Vite + Tailwind) and talks to the API over the same
+origin, so session cookies stay first-party.
+
+```bash
+npm run dev:web        # Vite on :5173, proxying API routes to :8787
+npm run build:web      # emit web/dist
+```
+
+Once `web/dist` exists the API serves it itself — one process, one origin:
+
+```bash
+npm run build:web && npm start   # UI + API on http://127.0.0.1:8787
+```
+
+Set `WEB_DIST` to serve a bundle from somewhere else, or delete `web/dist` (and unset
+`WEB_DIST`) to run API-only. The client reconnects its SSE stream with the last message id
+it saw, so a dropped connection replays exactly what it missed and never duplicates.
 
 ### Trying the API
 

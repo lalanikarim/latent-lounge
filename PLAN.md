@@ -11,7 +11,8 @@ _Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No
 | 2 — HTTP API + SSE | ✅ complete (`feature/phase-2-http-api`) — 43 tests total; SSE cursor reconnect verified lossless |
 | 3 — durable agent runtime | ✅ complete (`feature/phase-3-agent-runtime`) — 58 tests; real-model end-to-end reply + SIGKILL crash-resume verified |
 | 4 — agent memory | ✅ complete (`feature/phase-4-agent-memory`) — scratchpad per room + distilled long-term doc, injection, admin view; 75 tests; live distillation verified against a real model |
-| 5 — web UI | not started |
+| 5 — web UI | ✅ complete (`feature/phase-5-web-ui`) — React/Vite/Tailwind client in `web/`, SSE cursor reconnect, optimistic sends, admin agent CRUD + model discovery + memory view; 93 tests (11 in the workspace); browser e2e green incl. live agent reply over SSE |
+| 5.5 — agent memory tool (hybrid C) | next — decision recorded, see Phase 5.5 |
 | 6 — hardening | not started |
 | 7 — stretch | post-MVP |
 
@@ -29,6 +30,11 @@ _Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No
 - **Memory is written by an explicit pass, not by the agent.** v1 agents are tool-less (SPEC §6), so they cannot write their own scratchpad: every handled message appends to the room's scratchpad — including turns where the agent stayed silent, so passive internalizing still accumulates — and overflow distills into the long-term document.
 - **Long term is written before short term is trimmed.** A failed distillation leaves the scratchpad untouched (facts cannot be lost to a bad model call), and the pass retries at the next overflow. Distillation runs on the agent's own model, outside its conversation, with a hard timeout so a wedged endpoint never stalls the chat queue.
 - **`MEMORY_MAX_ENTRIES`** tunes how long an agent keeps a room verbatim before distilling; default 24.
+- **Web client is hand-rolled Tailwind, not shadcn/ui:** the surface is small (sidebar, transcript, composer, admin table) and shadcn would add a component registry + Radix dependency for a handful of elements. Tokens live in `web/src/styles.css` under `@theme`.
+- **Chat state is a pure reducer** (`web/src/state/chat.ts`): SSE replays, backfill and optimistic sends all funnel through it, deduping by message id and keeping the cursor monotonic — that is what makes reconnects lossless. The API layer stays thin and untyped-shared (`web/src/api/types.ts`) rather than importing server code across the workspace boundary.
+- **One origin for UI + API:** when `web/dist` exists (or `WEB_DIST` is set) the Hono app serves the bundle itself, so guest cookies are first-party. API paths are enumerated in `API_PATHS` and keep answering JSON 404s — a wrong endpoint never silently returns HTML.
+- **`GET /session` answers anonymous visitors with `{ participant: null }`** instead of 401. "No credential" is the login screen's normal state; a bad or expired token is still a 401.
+- **Server-side enrichment for the client:** `/conversations` resolves DM `title` + `peer`, and `GET /rooms/:id/members` (members/admin only) plus admin `GET /models?baseUrl=` discovery exist so the UI does no N+1 lookups.
 
 ## Dependency graph
 
@@ -145,9 +151,16 @@ Goal: short-term scratchpads + durable long-term memory.
 
 Exit criteria: scratchpad + long-term memory verified; admin-only access enforced.
 
-## Phase 5 — Web UI
+## Phase 5 — Web UI ✅
 
 Goal: a modern, usable chat client.
+
+Shipped: `web/` npm workspace (React 19, Vite, Tailwind v4, Vitest+jsdom), guest sign-in, room/DM
+sidebar with unread badges and room browser, markdown transcript with AI/guest badges, optimistic
+composer, SSE stream with cursor reconnect and exponential backoff, admin view with agent CRUD,
+model discovery against any OpenAI-compatible endpoint, and the memory inspector. Verified in
+headless Chromium: two users chatting live, backlog on join, admin mode, and an agent reply from a
+real local model arriving over SSE without a reload.
 
 - React + Vite + Tailwind + shadcn/ui (or equivalent): sidebar (rooms/DMs), message stream, composer, presence, markdown rendering, bot badges.
 - SSE wiring with cursor reconnect; optimistic rendering.
@@ -156,6 +169,25 @@ Goal: a modern, usable chat client.
 - E2E smoke: post message → visible in UI → agent reply appears.
 
 Exit criteria: browser e2e green; admin views render agent memories.
+
+## Phase 5.5 — Agent memory tool (next)
+
+Goal: let agents write their own memory instead of relying only on the automatic pass, without
+losing the safety net that pass provides. Decision: **hybrid C** — a narrow `remember()` tool over
+pi-durable documents, automatic distillation kept as a backstop.
+
+- Expose one model-facing tool via pi-durable's `defineTool`, wired per conversation with
+  `configure({ tools, modelTools })`; the unused `agents.tool_policy` column becomes the per-agent
+  switch for it.
+- Primitives used: `api.commit(tx => tx.doc(token))` on CRDT documents for durable notes, `section()`
+  to render them into the system prompt, and structured input entries (`submit({ entry })`) so a note's
+  provenance (room, trigger message) is durable data rather than prose.
+- The automatic scratchpad/distillation pass stays: agents that never call the tool still remember.
+- Two carry-over fixes land with it: room identity as a structured entry on `submit()` instead of only
+  in prompt text, and running distillation from the harness `afterRun` hook so it leaves the reply path.
+
+Exit criteria: an agent can persist a fact by calling `remember()` and recall it in another room after
+its scratchpad has rolled over; disabling the tool per agent hides it from that model's tool list.
 
 ## Phase 6 — Hardening & launch prep
 
