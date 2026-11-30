@@ -45,11 +45,25 @@ export type DistillRequest = {
  */
 export type Distiller = (request: DistillRequest) => Promise<string | null>;
 
+/** What an agent asked to keep, before provenance is attached. */
+export type NoteInput = {
+  note: string;
+  roomId: string | null;
+  roomName: string;
+  triggerMessage: number | null;
+};
+
+export type NoteOutcome = { saved: boolean; id: number | null; reason?: "duplicate" };
+
 export type MemoryOptions = {
   /** Newest exchanges kept verbatim before older ones roll into the summary. */
   maxEntries?: number;
   /** Budget for a room summary. */
   maxSummaryChars?: number;
+  /** Undistilled notes an agent carries before they are folded into long-term memory. */
+  maxNotesBeforeFold?: number;
+  /** Most deliberate notes rendered into context. */
+  maxNotesInContext?: number;
   /** Budget for the unified long-term document. */
   maxMemoryChars?: number;
   /** Budget for the memory block injected into a prompt. */
@@ -61,6 +75,8 @@ const DEFAULTS = {
   maxSummaryChars: 1_200,
   maxMemoryChars: 4_000,
   maxContextChars: 6_000,
+  maxNotesBeforeFold: 8,
+  maxNotesInContext: 20,
 } as const;
 
 /** Parse a stored scratchpad, treating pre-existing plain text as the summary. */
@@ -83,6 +99,13 @@ export type MemoryManager = {
   record(agentId: string, message: Message, reply: string | null): Promise<void>;
   /** The memory block injected ahead of a new message, or "" when there is nothing to remember. */
   contextFor(agentId: string, conversationId: string): string;
+  /** Fold accumulated deliberate notes into long-term memory (no-op below the threshold). */
+  foldNotes(agentId: string): Promise<void>;
+  /**
+   * Persist a note the agent chose to keep (its `remember` tool). Repeating a recent note is not an
+   * error: a tool call replayed after a crash must land the same memory exactly once.
+   */
+  remember(agentId: string, input: NoteInput): NoteOutcome;
 };
 
 export function createMemoryManager(store: ChatStore, options: MemoryOptions & { distiller?: Distiller } = {}): MemoryManager {
@@ -146,18 +169,48 @@ export function createMemoryManager(store: ChatStore, options: MemoryOptions & {
     });
 
     if (notes.entries.length > limits.maxEntries && (await compact(agentId, roomNameOf(store, message.conversationId), message.conversationId, notes))) {
+      await foldNotes(agentId);
       return;
     }
     store.putScratchpad(agentId, message.conversationId, JSON.stringify(notes));
+    await foldNotes(agentId);
+  };
+
+  /** Fold deliberate notes into long-term memory once enough have piled up. */
+  const foldNotes = async (agentId: string): Promise<void> => {
+    const notes = store.listAgentNotes(agentId);
+    if (notes.length < limits.maxNotesBeforeFold) return;
+
+    const incoming = notes.map((note) => `- ${note.roomName === "" ? note.note : `${note.note} (in ${note.roomName})`}`).join("\n");
+    const merged = await fold({
+      kind: "distill",
+      agentId,
+      roomName: notes.at(-1)?.roomName ?? "",
+      current: store.getMemory(agentId)?.content ?? "",
+      incoming,
+      maxChars: limits.maxMemoryChars,
+    });
+    // Long term first again: nothing is marked distilled unless the merged document was written.
+    if (merged === null) return;
+    store.putMemory(agentId, merged);
+    store.markAgentNotesDistilled(notes.map((note) => note.id));
   };
 
   const contextFor = (agentId: string, conversationId: string): string => {
+    // Isolation by construction: an agent never receives memory for a room it is not party to.
+    if (!store.isMember(agentId, conversationId)) return "";
+
     const memory = store.getMemory(agentId)?.content?.trim() ?? "";
     const scratchpad = store.getScratchpad(agentId, conversationId);
     const notes = readNotes(scratchpad?.notes ?? "");
 
     const sections: string[] = [];
     if (memory !== "") sections.push(`Long-term memory:\n${memory}`);
+    const deliberate = store.listAgentNotes(agentId, { limit: limits.maxNotesInContext });
+    if (deliberate.length > 0) {
+      const lines = deliberate.map((note) => `- ${note.note}${note.roomName === "" ? "" : ` (in ${note.roomName})`}`).join("\n");
+      sections.push(`What you decided to remember:\n${lines}`);
+    }
     if (notes.summary !== "" || notes.entries.length > 0) {
       const recent = notes.entries.map(renderEntry).join("\n");
       sections.push(
@@ -170,7 +223,25 @@ export function createMemoryManager(store: ChatStore, options: MemoryOptions & {
     return `<your_memory>\n${block.length > limits.maxContextChars ? `${block.slice(0, limits.maxContextChars - 1)}…` : block}\n</your_memory>`;
   };
 
-  return { record, contextFor };
+  const remember = (agentId: string, input: NoteInput): NoteOutcome => {
+    const body = input.note.trim();
+    if (body === "" || agentId === "") return { saved: false, id: null, reason: "duplicate" };
+
+    // Replay guard: the harness may re-run a tool call it could not settle; land it once.
+    const existing = store.findRecentAgentNote(agentId, body);
+    if (existing) return { saved: false, id: existing.id, reason: "duplicate" };
+
+    const saved = store.addAgentNote({
+      agentId,
+      note: body,
+      roomId: input.roomId,
+      roomName: input.roomName,
+      triggerMessage: input.triggerMessage,
+    });
+    return { saved: true, id: saved.id };
+  };
+
+  return { record, contextFor, remember, foldNotes };
 }
 
 function roomNameOf(store: ChatStore, conversationId: string): string {

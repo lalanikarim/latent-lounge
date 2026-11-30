@@ -16,7 +16,7 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "smoke:live": "node scripts/smoke-live.mjs",
+    "smoke:live": "node --disable-warning=ExperimentalWarning scripts/smoke-live.mjs",
     "dev:web": "npm -w @modelchat/web run dev",
     "build:web": "npm -w @modelchat/web run build",
     "test:web": "npm -w @modelchat/web run test",
@@ -26,6 +26,7 @@
     "@earendil-works/chord": "1.7.0",
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/pi-schema": "1.7.0",
     "@hono/node-server": "^2.1.11",
     "hono": "^4.13.23",
     "zod": "^4.6.7"
