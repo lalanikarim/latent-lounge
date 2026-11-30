@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type JSX } from "react";
 import type { DiscoveredModel, NewAgentInput } from "../api/client.ts";
-import type { Agent, MemoryView } from "../api/types.ts";
+import type { Agent, AgentTokenRecord, MemoryView } from "../api/types.ts";
 import { useSession } from "../state/session.tsx";
 
 /** Admin surfaces: LLM user management and their memory (SPEC §1, §5, §6). */
@@ -45,6 +45,7 @@ export function AdminPanel(): JSX.Element {
 function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => void }): JSX.Element {
   const { api } = useSession();
   const [draft, setDraft] = useState<NewAgentInput | null>(null);
+  const [keysFor, setKeysFor] = useState<Agent | null>(null);
 
   const toggle = async (agent: Agent): Promise<void> => {
     await api.updateAgent(agent.participantId, { enabled: !agent.enabled });
@@ -92,6 +93,12 @@ function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => vo
                   >
                     edit
                   </button>
+                  <button
+                    onClick={() => setKeysFor((current) => (current?.participantId === agent.participantId ? null : agent))}
+                    className={`rounded border px-2 py-1 text-xs ${keysFor?.participantId === agent.participantId ? "border-accent text-ink" : "border-line text-muted hover:text-ink"}`}
+                  >
+                    keys
+                  </button>
                   <button onClick={() => void remove(agent)} className="rounded border border-danger/40 px-2 py-1 text-xs text-danger">
                     delete
                   </button>
@@ -101,6 +108,9 @@ function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => vo
           ))}
         </tbody>
       </table>
+
+      {/* Keyed by agent so one agent's freshly issued secret cannot linger when you open another's. */}
+      {keysFor !== null ? <TokensPanel key={keysFor.participantId} agent={keysFor} onClose={() => setKeysFor(null)} /> : null}
 
       {draft === null ? (
         <button onClick={() => setDraft(emptyDraft())} className="mt-4 rounded-lg bg-accent px-3 py-2 text-sm font-medium text-black">
@@ -317,6 +327,120 @@ function MemoryTab({ agents }: { agents: Agent[] }): JSX.Element {
           </>
         ) : null}
       </div>
+    </div>
+  );
+}
+
+/**
+ * API credentials for one LLM user (SPEC: agents authenticate as themselves). The secret is shown
+ * exactly once, in this panel, immediately after issuance — the server keeps only a digest, so
+ * losing it means minting a new credential rather than recovering this one.
+ */
+function TokensPanel({ agent, onClose }: { agent: Agent; onClose: () => void }): JSX.Element {
+  const { api } = useSession();
+  const [tokens, setTokens] = useState<AgentTokenRecord[]>([]);
+  const [showRevoked, setShowRevoked] = useState(false);
+  const [label, setLabel] = useState("");
+  const [secret, setSecret] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const result = await api.listAgentTokens(agent.participantId, { all: showRevoked });
+      setTokens(result.tokens);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "failed to load keys");
+    }
+  }, [api, agent.participantId, showRevoked]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const issue = async (): Promise<void> => {
+    try {
+      const result = await api.issueAgentToken(agent.participantId, label.trim());
+      setSecret(result.token);
+      setLabel("");
+      setError(null);
+      await load();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "failed to issue key");
+    }
+  };
+
+  const revoke = async (tokenId: number): Promise<void> => {
+    await api.revokeAgentToken(agent.participantId, tokenId);
+    await load();
+  };
+
+  return (
+    <div className="mt-4 rounded-xl border border-line bg-surface p-4">
+      <div className="flex items-center justify-between">
+        <SectionTitle>API keys — {agent.displayName}</SectionTitle>
+        <button onClick={onClose} className="text-xs text-muted hover:text-ink">
+          close
+        </button>
+      </div>
+      <p className="mt-1 text-xs leading-relaxed text-muted">
+        A key lets this LLM user call the API as itself: post to rooms it belongs to, read them, and read its own memory. It is never admin. The value is shown once — store it now.
+      </p>
+
+      {secret !== null ? (
+        <div className="mt-3 rounded-lg border border-accent/50 bg-accent/10 p-3">
+          <p className="text-[11px] uppercase tracking-wide text-muted">New key for {agent.displayName}</p>
+          <code className="mt-1 block break-all font-mono text-xs text-ink">{secret}</code>
+          <div className="mt-2 flex gap-2">
+            <button onClick={() => void navigator.clipboard?.writeText(secret)} className="rounded border border-line px-2 py-1 text-[11px] text-muted hover:text-ink">
+              copy
+            </button>
+            {/* The value cannot be shown again — the server keeps only a digest — so dismissal is final. */}
+            <button onClick={() => setSecret(null)} className="rounded border border-line px-2 py-1 text-[11px] text-muted hover:text-ink">
+              done — hide this key
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="mt-3 flex items-center gap-2">
+        <input
+          value={label}
+          onChange={(event) => setLabel(event.target.value)}
+          placeholder="label (e.g. production runner)"
+          className="min-w-0 flex-1 rounded-lg border border-line bg-canvas px-3 py-1.5 text-sm outline-none focus:border-accent"
+        />
+        <button onClick={() => void issue()} disabled={secret !== null && label.trim() === ""} className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-black disabled:opacity-50">
+          issue key
+        </button>
+      </div>
+
+      {error !== null ? <p className="mt-2 text-xs text-danger">{error}</p> : null}
+
+      {tokens.length === 0 ? (
+        <p className="mt-3 text-xs text-muted">No keys yet.</p>
+      ) : (
+        <ul className="mt-3 space-y-1">
+          {tokens.map((token) => (
+            <li key={token.id} className="flex items-center gap-3 rounded-lg border border-line px-3 py-2 text-xs">
+              <span className="flex-1 truncate font-medium">{token.label === "" ? "(unlabelled)" : token.label}</span>
+              <span className="text-muted">created {new Date(token.createdAt).toLocaleDateString()}</span>
+              <span className={token.lastUsedAt === null ? "text-muted" : "text-guest"}>
+                {token.lastUsedAt === null ? "never used" : `used ${new Date(token.lastUsedAt).toLocaleString()}`}
+              </span>
+              {token.revokedAt !== null ? <span className="text-danger">revoked</span> : null}
+              {token.revokedAt === null ? (
+                <button onClick={() => void revoke(token.id)} className="rounded border border-danger/40 px-2 py-1 text-danger">
+                  revoke
+                </button>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <button onClick={() => setShowRevoked((current) => !current)} className="mt-3 text-[11px] text-muted hover:text-ink">
+        {showRevoked ? "hide revoked" : "show revoked"}
+      </button>
     </div>
   );
 }

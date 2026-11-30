@@ -86,3 +86,13 @@ export type MemoryView = {
     updatedAt: string;
   }[];
 };
+
+/** Metadata for one agent API credential. The secret itself is never included. */
+export type AgentTokenRecord = {
+  id: number;
+  agentId: string;
+  label: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+};
