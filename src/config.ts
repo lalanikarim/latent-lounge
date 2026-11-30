@@ -20,6 +20,8 @@ const EnvSchema = z.object({
    * key is generated, which invalidates guest sessions on restart.
    */
   SESSION_SECRET: z.string().min(16).optional(),
+  /** Built web client to serve from the API origin; unset means API-only (the Vite dev server serves the UI). */
+  WEB_DIST: z.string().min(1).optional(),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 });
 

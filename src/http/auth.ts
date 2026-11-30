@@ -103,6 +103,14 @@ export function requirePrincipal(c: Context, deps: AuthDeps): Principal {
   return { participantId: participant.id, isAdmin: participant.isAdmin, via: "session" };
 }
 
+/**
+ * Whether a request carries any credential at all. Distinguishes "anonymous visitor" (no cookie, no
+ * bearer) from "presented a credential we rejected", which are different states for the client.
+ */
+export function hasCredentials(c: Context, deps: AuthDeps): boolean {
+  return extractToken(c) !== null || (deps.adminToken !== undefined && c.req.header("authorization") !== undefined);
+}
+
 /** Cookie value attributes for a guest session. */
 export function sessionCookie(token: string): string {
   return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax`;

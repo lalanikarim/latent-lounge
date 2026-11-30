@@ -1,9 +1,13 @@
 // HTTP application: routing, request validation, SSE delivery. The store is the only source of
 // truth; this layer never mutates state outside a store call.
+import { serveStatic } from "@hono/node-server/serve-static";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { Config } from "../config.ts";
 import { type ChatStore, NewAgentInput, AgentPatch, StoreError, type Message } from "../store/index.ts";
+import { discoverModels, envCredentialResolver } from "../agent/models.ts";
 import { type MessageBus } from "./bus.ts";
 import {
   HttpError,
@@ -11,6 +15,7 @@ import {
   type Principal,
   type SessionTokens,
   clearedSessionCookie,
+  hasCredentials,
   requirePrincipal,
   sessionCookie,
 } from "./auth.ts";
@@ -24,7 +29,30 @@ export type AppDeps = {
   adminParticipantId: string | undefined;
   /** SSE keepalive interval; tests shorten it to avoid waiting. */
   heartbeatMs?: number | undefined;
+  /**
+   * Directory holding the built web client. When set, the API and the UI are served from one origin
+   * (so session cookies stay first-party) and unknown non-API GETs fall back to the app shell.
+   */
+  staticRoot?: string | undefined;
 };
+
+/**
+ * Server-owned URL space. Anything here answers with JSON even when a static bundle is mounted, so
+ * a typo in an endpoint never silently returns HTML. Mirrors `API_PREFIXES` in web/vite.config.ts.
+ */
+export const API_PATHS = [
+  "/healthz",
+  "/session",
+  "/sessions",
+  "/participants",
+  "/rooms",
+  "/conversations",
+  "/messages",
+  "/dms",
+  "/agents",
+  "/stream",
+  "/models",
+] as const;
 
 const GuestBody = z.object({ displayName: z.string().trim().min(1).max(40) });
 const RoomBody = z.object({ name: z.string().trim().min(1).max(80) });
@@ -83,6 +111,9 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get("/session", (c) => {
+    // A visitor with no credential is anonymous, which is a normal state for the login screen — not
+    // a 401. A bad or expired token still fails authentication loudly.
+    if (!hasCredentials(c, auth())) return c.json({ participant: null, isAdmin: false });
     const who = principal(c);
     const participant = store.getParticipant(who.participantId);
     if (!participant) throw new HttpError(403, "session subject no longer exists");
@@ -152,6 +183,22 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({ ok: true });
   });
 
+  /** Who is in a room: members see the roster, admins see it for management, nobody else. */
+  app.get("/rooms/:id/members", (c) => {
+    const who = principal(c);
+    const roomId = c.req.param("id");
+    if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
+    if (!store.isMember(who.participantId, roomId) && !who.isAdmin) throw new HttpError(403, "not a member");
+    return c.json({
+      members: store.membersOf(roomId).map((member) => ({
+        id: member.id,
+        kind: member.kind,
+        displayName: member.displayName,
+        avatarUrl: member.avatarUrl,
+      })),
+    });
+  });
+
   app.post("/rooms/:id/leave", (c) => {
     const who = principal(c);
     const roomId = c.req.param("id");
@@ -162,9 +209,25 @@ export function createApp(deps: AppDeps): Hono {
 
   // ---- conversations & messages ----------------------------------------------
 
+  /** Conversations the caller belongs to, titled and with the DM peer resolved for display. */
   app.get("/conversations", (c) => {
     const who = principal(c);
-    return c.json({ conversations: store.listConversationsFor(who.participantId) });
+    return c.json({
+      conversations: store.listConversationsFor(who.participantId).map((conversation) => {
+        if (conversation.kind === "room") {
+          return { id: conversation.id, kind: conversation.kind, title: conversation.name ?? "room", peer: null, createdAt: conversation.createdAt };
+        }
+        const peer = store.membersOf(conversation.id).find((member) => member.id !== who.participantId) ?? null;
+        return {
+          id: conversation.id,
+          kind: conversation.kind,
+          // Plain display name: the sidebar already groups DMs separately, so no sigil prefix.
+          title: peer ? peer.displayName : "direct message",
+          peer: peer === null ? null : { id: peer.id, kind: peer.kind, displayName: peer.displayName, avatarUrl: peer.avatarUrl },
+          createdAt: conversation.createdAt,
+        };
+      }),
+    });
   });
 
   /** Read a conversation's log. Members only — DMs are never readable by third parties. */
@@ -242,6 +305,27 @@ export function createApp(deps: AppDeps): Hono {
     requireAdmin(c, auth());
     store.deleteAgent(c.req.param("id"));
     return c.json({ ok: true });
+  });
+
+  /**
+   * Model discovery for one OpenAI-compatible endpoint (SPEC §6): the admin UI uses it to offer
+   * ids a server actually serves instead of requiring them to be typed from memory.
+   */
+  app.get("/models", async (c) => {
+    requireAdmin(c, auth());
+    const baseUrl = c.req.query("baseUrl") ?? "";
+    try {
+      const parsed = new URL(baseUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("unsupported protocol");
+    } catch {
+      throw new HttpError(422, "baseUrl must be an absolute http(s) URL");
+    }
+    const apiKey = envCredentialResolver()(c.req.query("apiKeyRef") ?? null);
+    try {
+      return c.json({ models: await discoverModels(baseUrl, apiKey) });
+    } catch (error) {
+      throw new HttpError(502, `discovery failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   });
 
   /** Admin-only introspection into an agent's short and long term memory (SPEC §5). */
@@ -334,6 +418,30 @@ export function createApp(deps: AppDeps): Hono {
       },
     });
   });
+
+  // ---- built web client (optional) ----------------------------------------------
+
+  if (deps.staticRoot !== undefined) {
+    const root = deps.staticRoot;
+    const isApiPath = (path: string): boolean => API_PATHS.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+
+    // Cache policy for the bundle only; API responses keep their own headers. Vite fingerprints
+    // asset filenames, so those are immutable while anything that can change in place (HTML) is not.
+    app.use("*", async (c, next) => {
+      await next();
+      if (isApiPath(c.req.path)) return;
+      c.res.headers.set("Cache-Control", c.req.path.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache");
+    });
+
+    // Registered last: matched API routes have already finalized their responses.
+    app.use("/*", serveStatic({ root }));
+    app.get("*", (c) => {
+      if (isApiPath(c.req.path)) throw new HttpError(404, "not found");
+      const shell = join(root, "index.html");
+      if (!existsSync(shell)) throw new HttpError(404, "web client is not built");
+      return c.html(readFileSync(shell, "utf8"));
+    });
+  }
 
   return app;
 }

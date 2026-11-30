@@ -6,6 +6,7 @@ import { createApp } from "../src/http/app.ts";
 import { MessageBus } from "../src/http/bus.ts";
 import { SessionTokens } from "../src/http/auth.ts";
 import { ChatStore, migrate } from "../src/store/index.ts";
+import { startMockOpenAI, type MockOpenAI } from "./support/mock-openai.ts";
 
 const ADMIN_TOKEN = "test-admin-token-0123456789";
 
@@ -104,6 +105,15 @@ describe("health and sessions", () => {
   it("rejects unauthenticated and forged sessions", async () => {
     expect((await harness.app.request("/rooms")).status).toBe(401);
     expect((await harness.app.request("/rooms", { headers: bearer("garbage.token") })).status).toBe(401);
+  });
+
+  it("treats a credential-less visitor as anonymous but still rejects forged tokens", async () => {
+    const anonymous = await harness.app.request("/session");
+    expect(anonymous.status).toBe(200);
+    expect(await anonymous.json()).toEqual({ participant: null, isAdmin: false });
+
+    // A token that exists but does not verify is an authentication failure, not anonymity.
+    expect((await harness.app.request("/session", { headers: bearer("garbage.token") })).status).toBe(401);
   });
 
   it("rejects a guest name that is too long", async () => {
@@ -489,5 +499,68 @@ describe("room membership management (admin)", () => {
       body: JSON.stringify({ participantId: "p_missing" }),
     });
     expect(noParticipant.status).toBe(404);
+  });
+});
+
+describe("conversation views and model discovery", () => {
+  const adminHeaders = () => ({ ...json, ...bearer(harness.adminToken) });
+
+  it("resolves DM titles to the peer name", async () => {
+    const me = await harness.guest("Alice");
+    const other = harness.store.createParticipant({ kind: "llm", displayName: "Aurora" });
+
+    const openRes = await harness.app.request("/dms", { method: "POST", headers: { ...json, ...bearer(me) }, body: JSON.stringify({ participantId: other.id }) });
+    expect(openRes.status).toBe(201);
+
+    const list = (await (await harness.app.request("/conversations", { headers: bearer(me) })).json()) as {
+      conversations: { kind: string; title: string; peer: { displayName: string } | null }[];
+    };
+    const dm = list.conversations.find((c) => c.kind === "dm");
+    expect(dm?.title).toBe("Aurora");
+    expect(dm?.peer?.displayName).toBe("Aurora");
+  });
+
+  it("lists room members for any member of the room", async () => {
+    const adminId = harness.store.listParticipants()[0]?.id ?? "";
+    const guest = await harness.guest("Alice");
+    const room = harness.store.createRoom({ name: "lobby", createdBy: adminId });
+
+    const denied = await harness.app.request(`/rooms/${room.id}/members`, { headers: bearer(guest) });
+    expect(denied.status).toBe(403); // not a member yet
+
+    harness.store.join(harness.store.listParticipants().find((p) => p.kind === "guest")!.id, room.id);
+    const listed = (await (await harness.app.request(`/rooms/${room.id}/members`, { headers: bearer(guest) })).json()) as {
+      members: { displayName: string }[];
+    };
+    expect(listed.members.map((m) => m.displayName).sort()).toEqual(["Alice", "admin"]);
+  });
+
+  it("discovers models through an OpenAI-compatible endpoint, admin only", async () => {
+    let upstream: MockOpenAI | undefined;
+    process.env.MC_TEST_DISCOVER_KEY = "secret";
+    try {
+      upstream = await startMockOpenAI();
+      const url = `${upstream.baseUrl}/models`;
+
+      const denied = await harness.app.request(`/models?baseUrl=${encodeURIComponent(upstream.baseUrl)}`, { headers: bearer(await harness.guest()) });
+      expect(denied.status).toBe(403);
+
+      const res = await harness.app.request(`/models?baseUrl=${encodeURIComponent(upstream.baseUrl)}&apiKeyRef=MC_TEST_DISCOVER_KEY`, {
+        headers: adminHeaders(),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { models: { id: string }[] };
+      expect(body.models.map((m) => m.id)).toEqual(["test-model", "other-model"]);
+      expect(url).toContain("/models");
+
+      const badUrl = await harness.app.request("/models?baseUrl=not-a-url", { headers: adminHeaders() });
+      expect(badUrl.status).toBe(422);
+
+      const unreachable = await harness.app.request(`/models?baseUrl=${encodeURIComponent("http://127.0.0.1:1/v1")}`, { headers: adminHeaders() });
+      expect(unreachable.status).toBe(502);
+    } finally {
+      delete process.env.MC_TEST_DISCOVER_KEY;
+      await upstream?.close();
+    }
   });
 });

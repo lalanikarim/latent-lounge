@@ -1,5 +1,6 @@
 // Entrypoint: open storage, bootstrap identity, serve HTTP + SSE.
 import { serve } from "@hono/node-server";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { loadConfig } from "./config.ts";
 import { createApp } from "./http/app.ts";
@@ -7,6 +8,12 @@ import { MessageBus } from "./http/bus.ts";
 import { SessionTokens } from "./http/auth.ts";
 import { ChatStore, migrate, openStoreDatabase } from "./store/index.ts";
 import { createAgentRuntime } from "./agent/runtime.ts";
+
+/** The workspace's compiled UI, when this checkout has one. */
+function defaultWebDist(): string | undefined {
+  const candidate = path.resolve("web/dist");
+  return existsSync(path.join(candidate, "index.html")) ? candidate : undefined;
+}
 
 const config = loadConfig();
 
@@ -37,7 +44,10 @@ const runtime = await createAgentRuntime({
   memory: config.MEMORY_MAX_ENTRIES === undefined ? {} : { maxEntries: config.MEMORY_MAX_ENTRIES },
 });
 
-const app = createApp({ store, bus, tokens: new SessionTokens(sessionSecret), config, adminParticipantId });
+// Serve the compiled UI from the API origin when it has been built; otherwise run API-only and let
+// the Vite dev server (or a CDN) handle the client.
+const staticRoot = config.WEB_DIST ?? defaultWebDist();
+const app = createApp({ store, bus, tokens: new SessionTokens(sessionSecret), config, adminParticipantId, staticRoot });
 
 const server = serve({ fetch: app.fetch, hostname: config.HOST, port: config.PORT });
 const address = server.address();
@@ -48,6 +58,7 @@ console.log(
     port: typeof address === "object" && address ? address.port : config.PORT,
     dataDir: config.DATA_DIR,
     adminEnabled: adminParticipantId !== undefined,
+    servingWebClient: staticRoot !== undefined,
   }),
 );
 
