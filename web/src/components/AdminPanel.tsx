@@ -3,6 +3,11 @@ import type { DiscoveredModel, NewAgentInput } from "../api/client.ts";
 import type { Agent, AgentTokenRecord, ApprovalRecord, MemoryView } from "../api/types.ts";
 import { useSession } from "../state/session.tsx";
 
+const TOOL_HINTS: Record<string, string> = {
+  remember: "writes its own long-term notes",
+  fetch_url: "reads one web page per call, guarded and audited",
+};
+
 /** Admin surfaces: LLM user management and their memory (SPEC §1, §5, §6). */
 export function AdminPanel({ approvalsTick = 0 }: { approvalsTick?: number }): JSX.Element {
   const { api } = useSession();
@@ -107,7 +112,10 @@ function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => vo
               <td className="py-2 font-medium">{agent.displayName}</td>
               <td className="py-2 font-mono text-xs text-muted">{agent.config?.modelId ?? "—"}</td>
               <td className="py-2 font-mono text-xs text-muted">{shortUrl(agent.config?.baseUrl)}</td>
-              <td className="py-2 text-xs text-muted">{(agent.config?.toolPolicy ?? []).join(", ") || "—"}</td>
+              <td className="py-2 text-xs text-muted">
+                {(agent.config?.toolPolicy ?? []).join(", ") || "—"}
+                {(agent.config?.fetchAllowlist ?? []).length > 0 ? <span className="block">hosts: {(agent.config?.fetchAllowlist ?? []).join(", ")}</span> : null}
+              </td>
               <td className="py-2">
                 <span className={agent.enabled ? "text-guest" : "text-muted"}>{agent.enabled ? "enabled" : "disabled"}</span>
               </td>
@@ -224,18 +232,40 @@ function AgentForm({ draft, onCancel, onSaved }: { draft: NewAgentInput; onCance
           <input className={inputClass} placeholder="UNSLOTH_API_KEY" value={value.apiKeyRef ?? ""} onChange={(event) => setValue({ ...value, apiKeyRef: event.target.value || null })} />
         </Field>
         <Field label="Tools">
-          <label className="flex items-center gap-2 py-1.5 text-sm">
-            <input
-              type="checkbox"
-              className="size-4 accent-[var(--color-accent)]"
-              checked={(value.toolPolicy ?? []).includes("remember")}
-              onChange={(event) => setValue({ ...value, toolPolicy: event.target.checked ? ["remember"] : [] })}
-            />
-            <span>
-              remember <span className="text-muted">— writes its own long-term notes</span>
-            </span>
-          </label>
+          {(["remember", "fetch_url"] as const).map((tool) => (
+            <label className="flex items-center gap-2 py-1.5 text-sm" key={tool}>
+              <input
+                type="checkbox"
+                className="size-4 accent-[var(--color-accent)]"
+                checked={(value.toolPolicy ?? []).includes(tool)}
+                onChange={(event) => {
+                  const current = value.toolPolicy ?? [];
+                  const next = event.target.checked ? [...current, tool] : current.filter((name) => name !== tool);
+                  setValue({ ...value, toolPolicy: next });
+                }}
+              />
+              <span>
+                {tool} <span className="text-muted">— {TOOL_HINTS[tool]}</span>
+              </span>
+            </label>
+          ))}
         </Field>
+        {(value.toolPolicy ?? []).includes("fetch_url") ? (
+          <Field label="Fetch hosts it may read without asking" wide>
+            <input
+              className={inputClass}
+              placeholder="docs.example.com, *.wikipedia.org"
+              value={(value.fetchAllowlist ?? []).join(", ")}
+              onChange={(event) =>
+                setValue({ ...value, fetchAllowlist: event.target.value.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "") })
+              }
+            />
+            <p className="mt-1.5 text-xs text-muted">
+              Exact hosts, or <code className="font-mono">*.example.com</code> for a host and its subdomains. Anything else is still fetchable — after a
+              person approves it. Internal and metadata addresses are refused outright.
+            </p>
+          </Field>
+        ) : null}
         <Field label="Persona" wide>
           <textarea rows={3} className={inputClass} value={value.persona} onChange={(event) => setValue({ ...value, persona: event.target.value })} />
         </Field>
@@ -588,7 +618,7 @@ function prettyArguments(value: string): string {
 }
 
 function emptyDraft(): NewAgentInput {
-  return { displayName: "", persona: "", baseUrl: "", modelId: "", apiKeyRef: null, toolPolicy: [] };
+  return { displayName: "", persona: "", baseUrl: "", modelId: "", apiKeyRef: null, toolPolicy: [], fetchAllowlist: [] };
 }
 
 function toDraft(agent: Agent): NewAgentInput {
@@ -600,6 +630,7 @@ function toDraft(agent: Agent): NewAgentInput {
     modelId: config?.modelId ?? "",
     apiKeyRef: config?.apiKeyRef ?? null,
     toolPolicy: config?.toolPolicy ?? [],
+    fetchAllowlist: config?.fetchAllowlist ?? [],
   };
 }
 

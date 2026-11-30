@@ -19,8 +19,10 @@ import type { ChatStore, Message } from "../store/index.ts";
 import type { MessageBus } from "../http/bus.ts";
 import { buildModelCatalog, providerIdFor } from "./models.ts";
 import { createMemoryManager, distillPrompt, type Distiller, type MemoryManager, type MemoryOptions } from "./memory.ts";
-import { createMemoryExtension, toolPolicyFor, type TurnContext } from "./tools.ts";
+import { createMemoryExtension, createFetchExtension, toolPolicyFor, type TurnContext } from "./tools.ts";
 import { APPROVAL_SIGNAL, createApprovalGate } from "./approvals.ts";
+import { createFetchTool, DEFAULT_FETCH_LIMITS, fetchNeedsApproval, type FetchLimits } from "./fetch.ts";
+import { FETCH_TOOL } from "./tools.ts";
 
 /** The whole answer must be this token for the agent to stay silent (SPEC §6: participate or not). */
 export const SILENCE_TOKEN = "NO_REPLY";
@@ -94,6 +96,8 @@ export type AgentRuntimeOptions = {
   memory?: MemoryOptions & { distiller?: Distiller } | false;
   /** Approval gates: which tool names need a person first, and how long a request stays answerable. */
   approvals?: { requireFor?: readonly string[]; timeoutMs?: number };
+  /** Web fetch limits; anything unset keeps the safe default (no private networks). */
+  fetch?: Partial<FetchLimits>;
 };
 
 export type AgentRuntime = {
@@ -172,9 +176,35 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   // tool policy an agent could shrink would be a permission the agent holds over its own gate.
   const approvalTimeoutMs = options.approvals?.timeoutMs ?? 60 * 60_000;
   const gatedTools = new Set(options.approvals?.requireFor ?? []);
+  // The fetch tool reads with the same guards regardless of who asks; only the pre-approved host list
+  // varies per agent, and that is what decides whether a call parks.
+  const fetchLimits: FetchLimits = { ...DEFAULT_FETCH_LIMITS, ...options.fetch };
+  if (fetchLimits.allowPrivateNetwork) {
+    console.warn("[agent] fetch: private network access is ENABLED — agents can reach internal addresses");
+  }
+  const fetchTools = createFetchExtension(
+    createFetchTool({
+      limits: fetchLimits,
+      allowlistFor: (agentId) => options.store.getAgent(agentId)?.fetchAllowlist ?? [],
+      agentForConversation: (conversationId) => options.store.agentIdForDurableConversation(Number(conversationId)) ?? undefined,
+    }),
+  );
+  registry.install(fetchTools.extension);
+
   const approvalGate = createApprovalGate({
     store: options.store,
-    requiresApproval: (toolName) => gatedTools.has(toolName),
+    requiresApproval: ({ toolName, agentId, arguments: args }) => {
+      // An operator override forces a gate; otherwise each tool decides for itself what is risky about
+      // this particular call.
+      if (gatedTools.has(toolName)) return true;
+      if (toolName === FETCH_TOOL) {
+        const url = typeof args.url === "string" ? args.url : "";
+        // The same limits the tool will enforce: whether a target is a decision depends on whether the
+        // operator has opened private ranges at all.
+        return fetchNeedsApproval(url, options.store.getAgent(agentId)?.fetchAllowlist ?? [], fetchLimits);
+      }
+      return false;
+    },
     agentForConversation: (conversationId) => options.store.agentIdForDurableConversation(Number(conversationId)) ?? undefined,
     turnContext: (conversationId) => activeTurns.get(conversationId),
     timeoutMs: approvalTimeoutMs,
@@ -251,7 +281,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     const model = { provider: providerIdFor(agent.baseUrl, agent.apiKeyRef), modelId: agent.modelId };
     const instructions = `${SYSTEM_INSTRUCTIONS}\n\nYour persona:\n${agent.persona || "(no persona configured)"}`;
     // Tools are per agent (SPEC §6): the policy decides whether the memory extension is selected.
-    const tools = toolPolicyFor(agent.toolPolicy, memoryTools, [approvalGate.extension]);
+    const tools = toolPolicyFor(agent.toolPolicy, memoryTools, [approvalGate.extension], fetchTools);
     const existing = options.store.getAgentConversation(agentId);
 
     if (existing !== null) {

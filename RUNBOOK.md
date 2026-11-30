@@ -130,6 +130,30 @@ curl -s localhost:8787/healthz
 - What an agent knows: `GET /agents/:id/memory` (long-term document, room scratchpads, and the notes
   it wrote with its `remember` tool; `?all=1` includes notes already folded into long-term memory).
 
+## Web fetch
+
+Agents granted `fetch_url` read one web page per call. What they can reach is decided in two places:
+
+- **The address policy** — not configurable, on purpose: http(s) only, no credentials in URLs, and no
+  private, loopback, link-local, CGNAT, multicast or reserved addresses. Link-local is where the cloud
+  metadata service lives, so it stays closed even with `FETCH_ALLOW_PRIVATE_NETWORK=true`. Every redirect
+  hop is validated the same way, and resolution happens inside the connection path, so a host that
+  re-resolves to an internal address is not reached either.
+- **The per-agent host list** — admin panel → agent → *Fetch hosts it may read without asking*: exact
+  hosts or `*.example.com` wildcards. Anything else still works but parks for approval like any other
+  gated call.
+
+Caps: `FETCH_TIMEOUT_MS`, `FETCH_MAX_BYTES` (bytes downloaded), `FETCH_MAX_CHARS` (text handed to the
+model), `FETCH_MAX_REDIRECTS`.
+
+Every fetch is an audit row in the approvals view, **including the refused ones** — that is where you will
+see an agent probing something it should not have. A target that the policy refuses outright does not open
+an approval request; only genuinely-unknown hosts park, so a pending request always means "should this
+have happened?" rather than "this was going to fail anyway".
+
+If you set `FETCH_ALLOW_PRIVATE_NETWORK=true`, do it on a development machine. The server logs a warning at
+startup when it is on.
+
 ## Common operations
 
 **Add an agent.** Register it, then put it in the rooms it should see:

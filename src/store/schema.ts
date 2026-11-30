@@ -228,6 +228,15 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX tool_calls_by_state ON tool_calls (approval_state, id);
     `,
   },
+  {
+    version: 7,
+    // Hosts an agent may fetch without asking first. A per-agent list rather than a global one
+    // because "which sites may this persona read" is a property of who the agent is and what it is
+    // for; anything off the list still works, it just goes through the approval gate.
+    sql: `
+      ALTER TABLE agents ADD COLUMN fetch_allowlist TEXT NOT NULL DEFAULT '[]';
+    `,
+  },
 ];
 
 /** Apply pending migrations inside transactions and record their version. */

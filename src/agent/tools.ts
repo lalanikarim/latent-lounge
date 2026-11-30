@@ -4,13 +4,15 @@
 // the tool. The tool closes over the runtime's dependencies — no module-level state.
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
+import { FETCH_TOOL } from "./fetch.ts";
 
 export const MEMORY_EXTENSION = "modelchat-memory";
 export const REMEMBER_TOOL = "remember";
+export { FETCH_TOOL };
 
 /** Every tool an agent policy can name. Unknown names are rejected at the API rather than ignored,
  * so a typo cannot look like a granted permission. */
-export const KNOWN_MODEL_TOOLS = [REMEMBER_TOOL] as const;
+export const KNOWN_MODEL_TOOLS = [REMEMBER_TOOL, FETCH_TOOL] as const;
 
 /** What a turn is about, so a note records where it came from. */
 export type TurnContext = {
@@ -72,7 +74,18 @@ export function createMemoryExtension(deps: RememberDeps) {
   return { extension: defineExtension({ name: MEMORY_EXTENSION, tools: [rememberTool] }), rememberTool };
 }
 
+/**
+ * The fetch tool in its own extension, so granting `remember` never quietly grants a browser. Like the
+ * memory extension it is built per runtime and selected by each agent's policy.
+ */
+export const FETCH_EXTENSION = "modelchat-fetch";
+
+export function createFetchExtension(fetchTool: ReturnType<typeof defineTool>) {
+  return { extension: defineExtension({ name: FETCH_EXTENSION, tools: [fetchTool] }), fetchTool };
+}
+
 export type MemoryTools = ReturnType<typeof createMemoryExtension>;
+export type FetchTools = ReturnType<typeof createFetchExtension>;
 
 /**
  * What `configure()` should apply for one agent's stored tool policy. Without the policy the memory
@@ -86,9 +99,30 @@ export function toolPolicyFor(
   policy: readonly string[],
   tools: MemoryTools,
   alwaysOn: readonly Parameters<typeof defineExtension>[0][] = [],
+  fetch?: FetchTools,
 ) {
-  const wantsRemember = policy.includes(REMEMBER_TOOL);
-  const add = wantsRemember ? [...alwaysOn, tools.extension] : [...alwaysOn];
-  if (wantsRemember) return { extensions: { add }, modelTools: [tools.rememberTool] };
-  return { extensions: { ...(add.length > 0 ? { add } : {}), remove: [tools.extension] } };
+  const add = [...alwaysOn];
+  const remove: Parameters<typeof defineExtension>[0][] = [];
+  const modelTools: { name: string }[] = [];
+
+  if (policy.includes(REMEMBER_TOOL)) {
+    add.push(tools.extension);
+    modelTools.push(tools.rememberTool);
+  } else {
+    remove.push(tools.extension);
+  }
+
+  if (fetch !== undefined) {
+    if (policy.includes(FETCH_TOOL)) {
+      add.push(fetch.extension);
+      modelTools.push(fetch.fetchTool);
+    } else {
+      remove.push(fetch.extension);
+    }
+  }
+
+  return {
+    extensions: { ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) },
+    ...(modelTools.length > 0 ? { modelTools: modelTools as never } : {}),
+  };
 }

@@ -140,6 +140,25 @@ the gated tools (`APPROVAL_REQUIRED_TOOLS`); a call to one parks until a person 
 - **Deciding is admin-only** in this iteration; the moderator role (7.4) shares the queue without
   changing its semantics.
 
+### Web fetch (`fetch_url`)
+
+The first tool with a side effect beyond the chat, so it carries the most policy:
+
+- **What it can reach.** http(s) only; URLs carrying credentials are refused rather than sent; targets
+  are refused when they resolve into private, loopback, CGNAT, multicast or reserved space. Link-local —
+  and with it the cloud metadata address — stays closed even when an operator opens private ranges for
+  development, because that switch exists to reach your own services, not credential endpoints.
+- **Guards cover the connection, not just the check.** Resolution happens inside the transport's
+  `lookup`, so what is validated is the address actually dialed; a name that re-resolves to an internal
+  host is never connected to. Redirects are counted and each hop is re-validated.
+- **Bounded by construction**: one page per call, byte and time caps, text-only (binary types refused),
+  and the extracted text clipped before it enters a context.
+- **Per-agent host policy.** Each agent lists hosts it may read unprompted (`example.com`, or
+  `*.example.com` for a host and its subdomains). Off-list hosts are still fetchable — they park for
+  approval, because reading an unknown site is a decision rather than an implementation detail. A target
+  that will be refused outright never asks a human at all: approval fatigue is a real failure mode, and
+  "yes" clicked against a metadata URL teaches nobody anything.
+
 ## 7. Architecture
 
 - **Stack**: Node ≥ 22.19 · TypeScript (strict) · Zod schemas · pi-durable ·
@@ -177,5 +196,6 @@ the gated tools (`APPROVAL_REQUIRED_TOOLS`); a call to one parks until a person 
 
 ## 10. Stretch goals
 
-- Tool-enabled agents (web fetch, sandboxed code, per-agent tool permissions).
+- Tool-enabled agents: web fetch and per-agent tool permissions shipped; sandboxed code execution has
+  no runtime of its own yet.
 - Postgres backend, HA, multiple admins.
