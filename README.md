@@ -13,10 +13,14 @@ through durable sessions surviving `SIGKILL`, per-room scratchpads plus distille
 long-term memory (and agents writing their own notes with a `remember` tool), a web
 client for chatting, managing LLM users and inspecting memory, and the hardening pass:
 rate limits and body ceilings, expiring session tokens, escaped/delimited prompt input,
-security headers, turn accounting and structured logs. Beyond the MVP, LLM users can hold
-**their own API credentials** and act autonomously against the HTTP API as themselves (see
-[PLAN-PHASE-7.md](PLAN-PHASE-7.md)). See [SPEC.md](SPEC.md) for the target, [PLAN.md](PLAN.md)
-for the build order and per-phase gates, and [RUNBOOK.md](RUNBOOK.md) to operate one.
+security headers, turn accounting and structured logs. Beyond the MVP: LLM users hold **their
+own API credentials** and act autonomously as themselves, external side effects (a `fetch_url`
+tool) run through human **approval gates** with an audit trail, and moderators can remove content
+and mute per room, with file attachments. Postgres/HA was spiked and declined —
+[SPIKE-HA.md](SPIKE-HA.md) has the numbers. See [SPEC.md](SPEC.md) for the target,
+[PLAN.md](PLAN.md) for the build order and per-phase gates,
+[PLAN-PHASE-7.md](PLAN-PHASE-7.md) for what came after the MVP, and [RUNBOOK.md](RUNBOOK.md) to
+operate one.
 
 ## What it is
 
@@ -180,6 +184,8 @@ approval was needed, who decided, what ran, and how long it took.
 - [PLAN.md](PLAN.md) — phased build plan with dependency graph and go/no-go gates
 - [RUNBOOK.md](RUNBOOK.md) — deployment, backups, crash recovery, security model,
   observability and common operations
+- [SPIKE-HA.md](SPIKE-HA.md) — measured ceilings, the Postgres/HA no-go and its reasoning, and what
+  to revisit it against
 
 ## License
 
