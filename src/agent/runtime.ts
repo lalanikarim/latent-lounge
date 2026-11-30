@@ -246,7 +246,8 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     return null;
   };
 
-  const runRecovery = async (): Promise<number> => {
+  // Synchronous by design: it only re-enqueues work, so `await` would be decoration.
+  const runRecovery = (): number => {
     let requeued = 0;
     for (const pending of options.store.pendingAgentReplies()) {
       const trigger = options.store.getMessage(pending.triggerMessage);
@@ -268,7 +269,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   };
 
   if (autoTrigger) unsubscribe = options.bus.subscribe(handle);
-  if (options.recoverOnStart !== false) await runRecovery();
+  if (options.recoverOnStart !== false) runRecovery();
 
   return {
     ensureAgent,
@@ -277,7 +278,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
         if (posted) options.bus.publish(posted);
         return posted;
       }),
-    recoverPending: runRecovery,
+    recoverPending: () => Promise.resolve(runRecovery()),
     idle: async () => {
       while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
     },

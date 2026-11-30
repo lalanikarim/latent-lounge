@@ -30,8 +30,18 @@ export class StoreError extends Error {
   }
 }
 
-const text = (value: unknown): string => String(value);
-const strOrNull = (value: unknown): string | null => (value === null || value === undefined ? null : String(value));
+/**
+ * Column readers that fail loudly. `String(value)` on an object would silently write "[object
+ * Object]" into a domain field, so anything non-scalar is treated as a schema bug.
+ */
+const scalar = (value: unknown): string => {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") return String(value);
+  throw new StoreError(`expected a scalar column value, got ${typeof value}`, "UNEXPECTED_COLUMN_TYPE");
+};
+
+const text = (value: unknown): string => (value === null || value === undefined ? "" : scalar(value));
+const strOrNull = (value: unknown): string | null => (value === null || value === undefined ? null : scalar(value));
 const bool = (value: unknown): boolean => Number(value) === 1;
 const numOrNull = (value: unknown): number | null =>
   value === null || value === undefined ? null : Number(value);

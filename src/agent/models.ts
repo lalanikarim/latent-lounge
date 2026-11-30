@@ -70,8 +70,9 @@ export function buildModelCatalog(agents: readonly AgentConfig[], resolveCredent
         auth: {
           apiKey: {
             name: `API key for ${entry.baseUrl}`,
-            check: async () => ({ type: "api_key" as const, source: "modelchat" }),
-            resolve: async () => ({ auth: { apiKey }, source: "modelchat" }),
+            // pi-ai's auth contract expects promises; nothing asynchronous to do here.
+            check: () => Promise.resolve({ type: "api_key" as const, source: "modelchat" }),
+            resolve: () => Promise.resolve({ auth: { apiKey }, source: "modelchat" }),
           },
         },
         models: [...entry.modelIds].map((modelId) => ({
