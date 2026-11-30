@@ -125,3 +125,49 @@ export const AgentPatch = z.object({
   enabled: z.boolean().optional(),
 });
 export type AgentPatch = z.infer<typeof AgentPatch>;
+
+/** One recorded agent turn: operational accounting, never part of an agent's context. */
+export const AgentTurn = z.object({
+  id: z.number().int(),
+  agentId: z.string(),
+  conversationId: z.string(),
+  triggerMessage: z.number().int(),
+  attempt: z.number().int(),
+  modelId: z.string(),
+  outcome: z.enum(["replied", "silent", "failed"]),
+  durationMs: z.number().int(),
+  inputTokens: z.number().int(),
+  outputTokens: z.number().int(),
+  totalTokens: z.number().int(),
+  createdAt: z.string(),
+});
+export type AgentTurn = z.infer<typeof AgentTurn>;
+
+/** What the runtime reports about a finished turn. Token counts are zero when the provider does not report them. */
+export type AgentTurnInput = {
+  agentId: string;
+  conversationId: string;
+  triggerMessage: number;
+  attempt: number;
+  modelId: string;
+  outcome: AgentTurn["outcome"];
+  durationMs: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+};
+
+/** Aggregated turn accounting for one agent. */
+export type AgentUsage = {
+  turns: number;
+  replied: number;
+  silent: number;
+  failed: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  averageDurationMs: number;
+  /** Wall-clock span the numbers cover, so a total is never mistaken for "recent". */
+  since: string | null;
+  until: string | null;
+};

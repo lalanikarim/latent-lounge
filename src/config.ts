@@ -2,6 +2,12 @@
 // missing environment never produces `undefined` downstream.
 import { z } from "zod";
 
+/** Environment variables are strings; accept the usual spellings of a boolean. */
+const booleanFromEnv = z
+  .enum(["true", "false", "1", "0"])
+  .optional()
+  .transform((value) => value === "true" || value === "1");
+
 const EnvSchema = z.object({
   HOST: z.string().min(1).default("127.0.0.1"),
   PORT: z.coerce.number().int().min(0).max(65535).default(8787),
@@ -22,6 +28,21 @@ const EnvSchema = z.object({
   SESSION_SECRET: z.string().min(16).optional(),
   /** Built web client to serve from the API origin; unset means API-only (the Vite dev server serves the UI). */
   WEB_DIST: z.string().min(1).optional(),
+  /** Request bodies larger than this are refused with 413 before they are buffered. */
+  MAX_BODY_BYTES: z.coerce.number().int().min(1024).max(1_048_576).default(64 * 1024),
+  /** Per participant: chat messages accepted per minute, with a burst allowance of double. */
+  RATE_LIMIT_MESSAGES_PER_MINUTE: z.coerce.number().int().min(1).max(10_000).default(20),
+  /** Per client (see TRUST_PROXY): guest sign-ups and room/DM creations allowed per minute. */
+  RATE_LIMIT_WRITES_PER_MINUTE: z.coerce.number().int().min(1).max(10_000).default(10),
+  /** Guest session tokens expire after this many days; re-signing is one click for a guest. */
+  SESSION_TTL_DAYS: z.coerce.number().int().min(1).max(365).default(30),
+  /**
+   * Read the client address from `x-forwarded-for`. Enable only when something in front of this
+   * process sets it (a reverse proxy); otherwise clients could spoof their way past rate limits.
+   */
+  TRUST_PROXY: booleanFromEnv,
+  /** Send the `Secure` cookie attribute. Defaults to on in production; set false for local http. */
+  COOKIE_SECURE: booleanFromEnv.optional(),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 });
 
@@ -43,5 +64,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   if (config.NODE_ENV === "production" && config.SESSION_SECRET === undefined) {
     throw new Error("invalid configuration:\n  SESSION_SECRET is required when NODE_ENV=production");
   }
+  // Unset means "secure in production, plain on http dev"; an explicit value always wins.
+  if (config.COOKIE_SECURE === undefined) config.COOKIE_SECURE = config.NODE_ENV === "production";
   return config;
 }

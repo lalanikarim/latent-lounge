@@ -1,6 +1,7 @@
 // HTTP application: routing, request validation, SSE delivery. The store is the only source of
 // truth; this layer never mutates state outside a store call.
 import { serveStatic } from "@hono/node-server/serve-static";
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Hono, type Context } from "hono";
@@ -10,6 +11,7 @@ import { type ChatStore, NewAgentInput, AgentPatch, StoreError, type Message } f
 import { discoverModels, envCredentialResolver } from "../agent/models.ts";
 import { KNOWN_MODEL_TOOLS } from "../agent/tools.ts";
 import { type MessageBus } from "./bus.ts";
+import { createRateLimiter, clientKey, type RateLimiter } from "./rate-limit.ts";
 import {
   HttpError,
   type AuthDeps,
@@ -55,6 +57,32 @@ export const API_PATHS = [
   "/models",
 ] as const;
 
+/** Response headers for every reply: no sniffing, no framing, and no referrer leakage to third parties. */
+const SECURITY_HEADERS: Record<string, string> = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "same-origin",
+  "x-frame-options": "DENY",
+};
+
+/**
+ * The built bundle is same-origin scripts and styles only. `unsafe-inline` for styles is required
+ * because React writes inline `style` attributes; markdown may embed remote images, hence img-src.
+ */
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https:",
+  "connect-src 'self'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+export function isApiPath(path: string): boolean {
+  return API_PATHS.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+}
+
 const GuestBody = z.object({ displayName: z.string().trim().min(1).max(40) });
 const RoomBody = z.object({ name: z.string().trim().min(1).max(80) });
 const DmBody = z.object({ participantId: z.string().min(1) });
@@ -86,28 +114,108 @@ export function createApp(deps: AppDeps): Hono {
   const auth = (): AuthDeps => ({ store, tokens, adminToken: config.ADMIN_TOKEN, adminParticipantId: deps.adminParticipantId });
   const principal = (c: Context): Principal => requirePrincipal(c, auth());
 
+  const startedAt = Date.now();
+  let activeStreams = 0;
+
+  // Two budgets: chat posting gets its own so a chatty participant cannot exhaust the shared one
+  // used for sign-ups and room churn (or vice versa).
+  const messageLimit = createRateLimiter({ perMinute: config.RATE_LIMIT_MESSAGES_PER_MINUTE });
+  const writeLimit = createRateLimiter({ perMinute: config.RATE_LIMIT_WRITES_PER_MINUTE });
+
+  /** Reject over budget with a standard 429; the caller's key is either a participant or an address. */
+  const enforce = (limiter: RateLimiter, key: string): void => {
+    const decision = limiter.check(key);
+    if (decision.allowed) return;
+    throw new HttpError(429, `rate limit reached; try again in ${decision.retryAfterSeconds}s`, {
+      "retry-after": String(decision.retryAfterSeconds),
+    });
+  };
+
   app.onError((error, c) => {
     const http = toHttp(error);
     if (http.status >= 500) console.error("[http]", http.message);
-    return c.json({ error: http.message }, http.status as 400);
+    const response = c.json({ error: http.message }, http.status as 400);
+    for (const [name, value] of Object.entries(http.headers)) response.headers.set(name, value);
+    return response;
+  });
+
+  // One place for everything derived from a finished response: baseline security headers, a request
+  // id for correlating client and server logs, and the structured access log. It runs in `finally` so
+  // error replies get them too — a 404 rendered inside someone else's frame is still clickjacking.
+  app.use("*", async (c, next) => {
+    const requestId = randomBytes(5).toString("hex");
+    const started = performance.now();
+    const credential = c.req.header("authorization")?.toLowerCase().startsWith("bearer ")
+      ? "bearer"
+      : c.req.header("cookie")
+        ? "cookie"
+        : "anon";
+
+    try {
+      await next();
+    } finally {
+      const path = c.req.path;
+      const status = c.res.status;
+
+      c.res.headers.set("x-request-id", requestId);
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) c.res.headers.set(name, value);
+      if (c.res.headers.get("content-type")?.includes("text/html")) c.res.headers.set("content-security-policy", CONTENT_SECURITY_POLICY);
+      // Chat content is private and cursor-driven: never let a shared cache hold it. The SSE stream
+      // sets its own no-transform policy, so it keeps that.
+      if (isApiPath(path) && !path.startsWith("/stream")) c.res.headers.set("cache-control", "no-store");
+
+      // One JSON line per request at debug level, and for failures at any level above `error`'s
+      // silence. Credentials are never logged — only that a request carried one. Long-lived SSE
+      // connections and bundle assets are skipped so the interesting traffic stays readable.
+      const report = config.LOG_LEVEL === "debug" || (status >= 400 && config.LOG_LEVEL !== "error") || status >= 500;
+      if (report && !path.startsWith("/stream") && !path.startsWith("/assets/")) {
+        const line = JSON.stringify({
+          msg: "request",
+          level: status >= 500 ? "error" : status >= 400 ? "warn" : "info",
+          requestId,
+          method: c.req.method,
+          path,
+          status,
+          durationMs: Math.round(performance.now() - started),
+          auth: credential,
+        });
+        if (status >= 500) console.error(line);
+        else if (status >= 400) console.warn(line);
+        else console.log(line);
+      }
+    }
   });
 
   // ---- health -----------------------------------------------------------------
 
-  app.get("/healthz", (c) => c.json({ ok: true, latestMessageId: store.latestMessageId() }));
+  // Liveness plus the handful of operational counters an operator actually looks at. Nothing here
+  // identifies participants or secrets.
+  app.get("/healthz", (c) =>
+    c.json({
+      ok: true,
+      latestMessageId: store.latestMessageId(),
+      uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
+      agents: store.listAgents().filter((agent) => agent.enabled).length,
+      pendingTurns: store.pendingAgentReplies().length,
+      streams: activeStreams,
+    }),
+  );
 
   // ---- sessions ---------------------------------------------------------------
 
   app.post("/sessions/guest", async (c) => {
-    const body = await parseBody(c, GuestBody);
+    enforce(writeLimit, clientKey(c.req.header("x-forwarded-for"), config.TRUST_PROXY));
+    const body = await parseBody(c, GuestBody, config.MAX_BODY_BYTES);
     const participant = store.createParticipant({ kind: "guest", displayName: body.displayName });
-    const token = tokens.sign(participant.id);
-    c.header("Set-Cookie", sessionCookie(token));
-    return c.json({ participant, token }, 201);
+    const expiresAt = new Date(Date.now() + config.SESSION_TTL_DAYS * 86_400_000);
+    const token = tokens.sign(participant.id, expiresAt);
+    c.header("Set-Cookie", sessionCookie(token, { secure: config.COOKIE_SECURE === true }));
+    // The expiry is returned so a client can re-auth before its token goes stale mid-session.
+    return c.json({ participant, token, expiresAt: expiresAt.toISOString() }, 201);
   });
 
   app.delete("/sessions/current", (c) => {
-    c.header("Set-Cookie", clearedSessionCookie());
+    c.header("Set-Cookie", clearedSessionCookie({ secure: config.COOKIE_SECURE === true }));
     return c.json({ ok: true });
   });
 
@@ -152,7 +260,8 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post("/rooms", async (c) => {
     const who = principal(c);
-    const body = await parseBody(c, RoomBody);
+    enforce(writeLimit, `room:${who.participantId}`);
+    const body = await parseBody(c, RoomBody, config.MAX_BODY_BYTES);
     return c.json({ room: store.createRoom({ name: body.name, createdBy: who.participantId }) }, 201);
   });
 
@@ -169,7 +278,7 @@ export function createApp(deps: AppDeps): Hono {
     requireAdmin(c, auth());
     const roomId = c.req.param("id");
     if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
-    const body = await parseBody(c, MembershipBody);
+    const body = await parseBody(c, MembershipBody, config.MAX_BODY_BYTES);
     if (!store.getParticipant(body.participantId)) throw new HttpError(404, "no such participant");
     store.join(body.participantId, roomId);
     return c.json({ ok: true }, 201);
@@ -179,7 +288,7 @@ export function createApp(deps: AppDeps): Hono {
     requireAdmin(c, auth());
     const roomId = c.req.param("id");
     if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
-    const body = await parseBody(c, MembershipBody);
+    const body = await parseBody(c, MembershipBody, config.MAX_BODY_BYTES);
     store.leave(body.participantId, roomId);
     return c.json({ ok: true });
   });
@@ -245,7 +354,8 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post("/messages", async (c) => {
     const who = principal(c);
-    const body = await parseBody(c, MessageBody);
+    enforce(messageLimit, who.participantId);
+    const body = await parseBody(c, MessageBody, config.MAX_BODY_BYTES);
     const message = store.postMessage({
       conversationId: body.conversationId,
       authorId: who.participantId,
@@ -258,7 +368,8 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post("/dms", async (c) => {
     const who = principal(c);
-    const body = await parseBody(c, DmBody);
+    enforce(writeLimit, `dm:${who.participantId}`);
+    const body = await parseBody(c, DmBody, config.MAX_BODY_BYTES);
     if (body.participantId === who.participantId) throw new HttpError(422, "cannot DM yourself");
     const other = store.getParticipant(body.participantId);
     if (!other) throw new HttpError(404, "no such participant");
@@ -297,7 +408,7 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post("/agents", async (c) => {
     requireAdmin(c, auth());
-    const body = await parseBody(c, NewAgentInput);
+    const body = await parseBody(c, NewAgentInput, config.MAX_BODY_BYTES);
     checkToolPolicy(body.toolPolicy);
     const created = store.createAgent(body);
     return c.json(created, 201);
@@ -305,7 +416,7 @@ export function createApp(deps: AppDeps): Hono {
 
   app.patch("/agents/:id", async (c) => {
     requireAdmin(c, auth());
-    const body = await parseBody(c, AgentPatch);
+    const body = await parseBody(c, AgentPatch, config.MAX_BODY_BYTES);
     checkToolPolicy(body.toolPolicy);
     return c.json({ agent: store.updateAgent(c.req.param("id"), body) });
   });
@@ -322,6 +433,9 @@ export function createApp(deps: AppDeps): Hono {
    */
   app.get("/models", async (c) => {
     requireAdmin(c, auth());
+    // Shared bucket: discovery reaches a third-party endpoint, so it is limited per process rather
+    // than per admin token (there is usually exactly one admin).
+    enforce(writeLimit, "discovery");
     const baseUrl = c.req.query("baseUrl") ?? "";
     try {
       const parsed = new URL(baseUrl);
@@ -361,6 +475,26 @@ export function createApp(deps: AppDeps): Hono {
     });
   });
 
+  /**
+   * Turn accounting for one agent (admin only): totals, per-room spend, and recent turns. Token
+   * counts are whatever the provider reported — local servers often report zero, which is shown as
+   * zero rather than estimated. `?window=24h|7d` limits the totals; recent turns are always returned.
+   */
+  app.get("/agents/:id/usage", (c) => {
+    requireAdmin(c, auth());
+    const agentId = c.req.param("id");
+    if (!store.getAgent(agentId)) throw new HttpError(404, "no such agent");
+    const window = c.req.query("window");
+    const hours = window === "24h" ? 24 : window === "7d" ? 168 : undefined;
+    return c.json({
+      agentId,
+      totals: store.agentUsage(agentId, hours ? { since: new Date(Date.now() - hours * 3_600_000) } : {}),
+      window: window ?? "all",
+      byRoom: store.agentUsageByRoom(agentId),
+      recent: store.listAgentTurns(agentId, 25),
+    });
+  });
+
   // ---- realtime ---------------------------------------------------------------
 
   /**
@@ -377,6 +511,7 @@ export function createApp(deps: AppDeps): Hono {
     const canSee = (message: Message): boolean => store.isMember(who.participantId, message.conversationId);
     const encode = new TextEncoder();
 
+    activeStreams += 1;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         let closed = false;
@@ -413,7 +548,9 @@ export function createApp(deps: AppDeps): Hono {
 
         // Cleanup runs when the client disconnects and the stream is cancelled.
         const cleanup = (): void => {
+          if (closed) return;
           closed = true;
+          activeStreams = Math.max(0, activeStreams - 1);
           unsubscribe();
           clearInterval(heartbeat);
         };
@@ -458,11 +595,12 @@ export function createApp(deps: AppDeps): Hono {
   return app;
 }
 
-async function parseBody<T extends z.ZodType>(c: { req: { json(): Promise<unknown> } }, schema: T): Promise<z.infer<T>> {
+async function parseBody<T extends z.ZodType>(c: Context, schema: T, maxBytes: number): Promise<z.infer<T>> {
   let raw: unknown;
   try {
-    raw = await c.req.json();
-  } catch {
+    raw = JSON.parse(await readCappedBody(c.req.raw, maxBytes));
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
     throw new HttpError(400, "request body must be valid JSON");
   }
   const parsed = schema.safeParse(raw);
@@ -476,4 +614,40 @@ function requireAdmin(c: Context, deps: AuthDeps): Principal {
   const who = requirePrincipal(c, deps);
   if (!who.isAdmin) throw new HttpError(403, "admin access required");
   return who;
+}
+
+/**
+ * Read a request body with a hard ceiling. `Content-Length` is checked first because it rejects the
+ * obvious case without reading anything; the running total catches a client that streams an oversized
+ * body without declaring its length.
+ */
+async function readCappedBody(request: Request, maxBytes: number): Promise<string> {
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > 0 && declared > maxBytes) {
+    throw new HttpError(413, `request body exceeds ${maxBytes} bytes`);
+  }
+  if (!request.body) return "";
+
+  // Typed explicitly: the DOM/undici stream types disagree about the chunk type across lib versions.
+  const reader: ReadableStreamDefaultReader<Uint8Array> = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new HttpError(413, `request body exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(value);
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }

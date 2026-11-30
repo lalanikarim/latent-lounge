@@ -4,6 +4,9 @@ import type { StoreDatabase } from "./db.ts";
 import {
   AgentConfig,
   AgentNote,
+  AgentTurn,
+  type AgentTurnInput,
+  type AgentUsage,
   MemoryDocument,
   Message,
   Participant,
@@ -652,6 +655,86 @@ export class ChatStore {
    * The same note is never stored twice: a tool call replayed after a crash must not duplicate a
    * memory. Compares trimmed text against the agent's most recent notes, distilled or not.
    */
+  /** Record one finished agent turn for operational accounting. */
+  recordAgentTurn(input: AgentTurnInput): void {
+    this.db
+      .prepare(
+        `INSERT INTO agent_turns (agent_id, conversation_id, trigger_message, attempt, model_id, outcome, duration_ms, input_tokens, output_tokens, total_tokens, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.agentId,
+        input.conversationId,
+        input.triggerMessage,
+        input.attempt,
+        input.modelId,
+        input.outcome,
+        Math.max(0, Math.round(input.durationMs)),
+        Math.max(0, Math.round(input.inputTokens ?? 0)),
+        Math.max(0, Math.round(input.outputTokens ?? 0)),
+        Math.max(0, Math.round(input.totalTokens ?? 0)),
+        nowIso(),
+      );
+  }
+
+  /** Recent turns, newest first. */
+  listAgentTurns(agentId: string, limit = 25): AgentTurn[] {
+    const rows = this.db.prepare("SELECT * FROM agent_turns WHERE agent_id = ? ORDER BY id DESC LIMIT ?").all(agentId, limit) as Row[];
+    return rows.map(toTurn);
+  }
+
+  /** Totals over one agent's turns, optionally limited to a time window. */
+  agentUsage(agentId: string, options: { since?: Date } = {}): AgentUsage {
+    const where = options.since ? "AND created_at >= ?" : "";
+    const args = options.since ? [agentId, options.since.toISOString()] : [agentId];
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS turns,
+                SUM(CASE WHEN outcome = 'replied' THEN 1 ELSE 0 END) AS replied,
+                SUM(CASE WHEN outcome = 'silent' THEN 1 ELSE 0 END) AS silent,
+                SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed,
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(AVG(duration_ms), 0) AS average_duration_ms,
+                MIN(created_at) AS since,
+                MAX(created_at) AS until
+         FROM agent_turns WHERE agent_id = ? ${where}`,
+      )
+      .get(...args) as Row;
+
+    return {
+      turns: Number(row.turns ?? 0),
+      replied: Number(row.replied ?? 0),
+      silent: Number(row.silent ?? 0),
+      failed: Number(row.failed ?? 0),
+      inputTokens: Number(row.input_tokens ?? 0),
+      outputTokens: Number(row.output_tokens ?? 0),
+      totalTokens: Number(row.total_tokens ?? 0),
+      averageDurationMs: Math.round(Number(row.average_duration_ms ?? 0)),
+      since: (row.since as string | null) ?? null,
+      until: (row.until as string | null) ?? null,
+    };
+  }
+
+  /** Turn counts per room, so an operator can see where an agent's spend actually goes. */
+  agentUsageByRoom(agentId: string, limit = 20): { conversationId: string; roomName: string; turns: number; totalTokens: number; failed: number }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT conversation_id, COUNT(*) AS turns, SUM(total_tokens) AS total_tokens,
+                SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed
+         FROM agent_turns WHERE agent_id = ? GROUP BY conversation_id ORDER BY turns DESC LIMIT ?`,
+      )
+      .all(agentId, limit) as Row[];
+    return rows.map((row) => ({
+      conversationId: String(row.conversation_id),
+      roomName: this.getConversation(String(row.conversation_id))?.name ?? String(row.conversation_id),
+      turns: Number(row.turns),
+      totalTokens: Number(row.total_tokens ?? 0),
+      failed: Number(row.failed ?? 0),
+    }));
+  }
+
   findRecentAgentNote(agentId: string, note: string, within = 50): AgentNote | null {
     const wanted = note.trim().toLowerCase();
     if (wanted === "") return null;
@@ -683,5 +766,22 @@ function toNote(row: Row): AgentNote {
     triggerMessage: numOrNull(row.trigger_message),
     createdAt: text(row.created_at),
     distilledAt: strOrNull(row.distilled_at),
+  });
+}
+
+function toTurn(row: Row): AgentTurn {
+  return AgentTurn.parse({
+    id: Number(row.id),
+    agentId: text(row.agent_id),
+    conversationId: text(row.conversation_id),
+    triggerMessage: Number(row.trigger_message),
+    attempt: Number(row.attempt),
+    modelId: text(row.model_id),
+    outcome: text(row.outcome),
+    durationMs: Number(row.duration_ms),
+    inputTokens: Number(row.input_tokens),
+    outputTokens: Number(row.output_tokens),
+    totalTokens: Number(row.total_tokens),
+    createdAt: text(row.created_at),
   });
 }

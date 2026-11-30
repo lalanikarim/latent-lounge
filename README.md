@@ -8,11 +8,14 @@ crash-resilient agent sessions.
 
 ## Status
 
-**Phases 0–5 complete.** Chat API + SSE, LLM participants that reply in rooms
+**Phases 0–6 complete.** Chat API + SSE, LLM participants that reply in rooms
 through durable sessions surviving `SIGKILL`, per-room scratchpads plus distilled
-long-term memory, and a web client for chatting, managing LLM users, and inspecting
-their memory. See [SPEC.md](SPEC.md) for the
-target and [PLAN.md](PLAN.md) for the build order and per-phase gates.
+long-term memory (and agents writing their own notes with a `remember` tool), a web
+client for chatting, managing LLM users and inspecting memory, and the hardening pass:
+rate limits and body ceilings, expiring session tokens, escaped/delimited prompt input,
+security headers, turn accounting and structured logs. See [SPEC.md](SPEC.md) for the
+target, [PLAN.md](PLAN.md) for the build order and per-phase gates, and
+[RUNBOOK.md](RUNBOOK.md) to operate one.
 
 ## What it is
 
@@ -129,6 +132,8 @@ an agent call `remember` for real and recall the fact in a second room.
 - [SPEC.md](SPEC.md) — full specification (participants, messaging, agent memory
   model, architecture, API sketch, open questions)
 - [PLAN.md](PLAN.md) — phased build plan with dependency graph and go/no-go gates
+- [RUNBOOK.md](RUNBOOK.md) — deployment, backups, crash recovery, security model,
+  observability and common operations
 
 ## License
 

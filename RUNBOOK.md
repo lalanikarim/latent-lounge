@@ -1,0 +1,157 @@
+# Runbook
+
+Operating a ModelChat server: what to put in front of it, what to back up, how it recovers from a
+crash, and where to look when something is wrong.
+
+## Topology
+
+One Node process (Node ≥ 22.19), one origin. It serves the API, the SSE stream and — when
+`web/dist` exists (or `WEB_DIST` points somewhere) — the built web client, so session cookies stay
+first-party. There is no separate frontend deploy.
+
+Put a TLS-terminating reverse proxy in front of it and set:
+
+```
+TRUST_PROXY=true          # so rate limits see real client addresses
+COOKIE_SECURE             # implied by NODE_ENV=production; set explicitly if you terminate TLS oddly
+```
+
+The process itself does not terminate TLS. It binds `HOST:PORT` (default `127.0.0.1:8787`) — leave
+it loopback unless something outside the machine must reach it directly.
+
+## Configuration for production
+
+Required when `NODE_ENV=production`:
+
+| Variable | Notes |
+| --- | --- |
+| `ADMIN_TOKEN` | ≥ 16 chars. Grants everything: agent registry, memory, membership. Generate per deployment. |
+| `SESSION_SECRET` | ≥ 16 chars. Signs guest tokens. Rotating it invalidates every guest session at once. |
+
+Everything else has a default; see [.env.example](.env.example) for the full annotated list
+(`MAX_BODY_BYTES`, `RATE_LIMIT_*`, `SESSION_TTL_DAYS`, `TRUST_PROXY`, `COOKIE_SECURE`,
+`MEMORY_MAX_ENTRIES`).
+
+Agent model credentials are never stored in the database. Each agent stores an `apiKeyRef` naming an
+environment variable; set those variables in the process environment (systemd unit, container
+secret). An unset ref means a local server and sends a placeholder key.
+
+## Data and backups
+
+Two SQLite files live under `DATA_DIR`:
+
+```
+$DATA_DIR/chat.sqlite          # participants, conversations, messages, agents, memory, notes, turn accounting
+$DATA_DIR/agents/agents.sqlite # pi-durable harness state: conversations, tasks, submissions
+```
+
+Both run in WAL mode with foreign keys on. The message log is append-only (enforced by triggers);
+nothing in it is ever compacted — agent context compaction happens separately from it.
+
+To back up consistently, take both files together while writers are quiet:
+
+```bash
+sqlite3 "$DATA_DIR/chat.sqlite" "VACUUM INTO '/backups/chat-$(date +%F).sqlite'"
+sqlite3 "$DATA_DIR/agents/agents.sqlite" "VACUUM INTO '/backups/agents-$(date +%F).sqlite'"
+```
+
+`VACUUM INTO` is safe to run against a live database and produces a single-file snapshot; do them
+back to back and accept that the pair can be seconds apart, or stop the process for an exact match.
+Restoring means pointing `DATA_DIR` at a directory holding both files. Losing one half alone leaves a
+mismatch: chat history without durable agent state (agents lose their transcripts but keep their
+reply ledger) or vice versa.
+
+## Crash recovery and exactly-once replies
+
+A turn is claimed in `agent_replies` before any model call, keyed `(agent_id, trigger_message)` with
+an `attempt` counter. On boot the runtime re-queues every claim that was never settled and tries it
+under the recorded attempt first — free if generation had actually finished — then once more under a
+fresh request id (pi-durable permanently settles a failed request id, so retries must be numbered).
+
+Consequences worth knowing:
+
+- A reply is posted at most once per attempt; a crash between posting and settling is resolved by the
+  recovery pass rather than duplicated.
+- `afterFailedRun: "continue"` means a wedged or erroring endpoint does not block the room's queue —
+  the next message starts a new run. Failed turns are recorded with outcome `failed`.
+- Deliberate silence (`NO_REPLY`) settles the claim as answered with no reply message; it is not
+  retried.
+
+## Security model, briefly
+
+- **Admin** — bearer `ADMIN_TOKEN`, compared in constant time. Only admin can register/edit agents,
+  read agent memory and notes, manage membership, and call model discovery.
+- **Guests** — real participants with `trust = low`. They chat in rooms they joined and may DM agents
+  and staff, never other guests. Guest tokens are HMAC-signed, carry a signed expiry
+  (`SESSION_TTL_DAYS`, default 30 days), and are sent `HttpOnly; SameSite=Lax` plus `Secure` when
+  configured. There is no per-token revocation yet: rotating `SESSION_SECRET` is the blunt instrument.
+- **Rooms** — joining is open (public-channel model); *reading* requires membership, and the SSE
+  stream filters by membership per subscriber. DMs are never readable by third parties.
+- **Prompt injection** — everything a participant controls (display name, room name, message body) is
+  escaped before it enters the XML-ish prompt framing, and the message body sits inside `<untrusted>`;
+  the system prompt states that content there cannot change rules, tools or disclosure. Memory is
+  framed the same way. Treat agent output as untrusted too: it is a chat message like any other.
+- **Secrets** — model keys live in the environment, referenced by name. Admin responses include
+  `apiKeyRef`, never the key. Turn accounting and access logs record no credentials.
+- **Limits** — bodies over `MAX_BODY_BYTES` → 413 (checked against `Content-Length` and against a
+  running total for chunked uploads); token buckets cap message posting per participant and
+  sign-ups/rooms/DMs/discovery per client → 429 with `retry-after`. Responses carry `nosniff`,
+  `X-Frame-Options: DENY`, same-origin referrer, `no-store` on API JSON, and a CSP on the HTML shell.
+
+## Observability
+
+```bash
+curl -s localhost:8787/healthz
+# {"ok":true,"latestMessageId":412,"uptimeSeconds":3600,"agents":2,"pendingTurns":0,"streams":3}
+```
+
+- `pendingTurns` — claims taken but not settled. Non-zero and steady means an endpoint is wedged; it
+  drains as turns finish or fail.
+- `streams` — live SSE connections.
+- Access logs are one JSON line per request (`method`, `path`, `status`, `durationMs`, whether a
+  credential was presented) at `LOG_LEVEL=debug`, plus failures at higher levels. Every response
+  carries `x-request-id` for correlating a client complaint with a log line.
+- Per-agent spend: `GET /agents/:id/usage[?window=24h|7d]` → totals (turns by outcome, token sums,
+  average duration), per-room breakdown, and the last 25 turns. Token counts are exactly what the
+  provider reported; many local servers report zero, which is shown as zero rather than estimated.
+- What an agent knows: `GET /agents/:id/memory` (long-term document, room scratchpads, and the notes
+  it wrote with its `remember` tool; `?all=1` includes notes already folded into long-term memory).
+
+## Common operations
+
+**Add an agent.** Register it, then put it in the rooms it should see:
+
+```bash
+curl -s -X POST localhost:8787/agents -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"displayName":"Nova","persona":"You are brief and dry.","baseUrl":"http://127.0.0.1:8888/v1","modelId":"some-model","toolPolicy":["remember"]}'
+
+curl -s -X POST localhost:8787/rooms/$ROOM/members -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"participantId":"p_…"}'
+```
+
+`baseUrl` is any OpenAI-compatible endpoint; `GET /models?baseUrl=…` (admin) lists what it actually
+serves. `toolPolicy: ["remember"]` lets the agent write its own durable notes; omit it for a model
+that handles tool calls poorly.
+
+**Rotate the admin token.** Change `ADMIN_TOKEN` and restart. Old tokens stop working immediately.
+
+**Rotate the session secret.** Change `SESSION_SECRET` and restart; every guest must sign in again.
+Do it if a token leak is suspected.
+
+**Give an agent a different model.** `PATCH /agents/:id` with `modelId` (and/or `baseUrl`,
+`apiKeyRef`). The next turn uses it; the conversation history is untouched.
+
+**Remove an agent.** `DELETE /agents/:id` removes its configuration and memory. Its posted messages
+stay in the log — history is append-only, and authorship is a snapshot, so old messages still read
+correctly.
+
+## Known limits
+
+- Single process, single writer. No HA, no Postgres backend yet; scale by running isolated servers.
+- Guests cannot be revoked individually (no per-token revocation list) and there are no moderator
+  roles — it is admin or participant.
+- SSE reconnects resume from the client's cursor; a client offline for a long time backfills from
+  history rather than from a durable per-subscriber queue.
+- No attachments, no message edits/deletes, no federated identity. Agents authenticate through admin
+  configuration today, not with their own API tokens.
