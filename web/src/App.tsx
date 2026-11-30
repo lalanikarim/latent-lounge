@@ -13,6 +13,9 @@ export function App(): JSX.Element {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [view, setView] = useState<"chat" | "admin">("chat");
   const [refreshToken, setRefreshToken] = useState(0);
+  /** Bumped by server notices so the admin's approval queue reloads itself. */
+  const [approvalsTick, setApprovalsTick] = useState(0);
+  const noticeWasSeen = useCallback(() => setApprovalsTick((tick) => tick + 1), []);
   /** Newest message id the user has looked at, per conversation. */
   const [lastSeen, setLastSeen] = useState<Record<string, number>>({});
 
@@ -54,7 +57,14 @@ export function App(): JSX.Element {
     };
   }, [api, me, selectedId]);
 
-  useChatStream({ after: 0, dispatch, enabled: me !== null });
+  useChatStream({
+    after: 0,
+    dispatch,
+    enabled: me !== null,
+    // Notices are cursorless nudges: the right reaction is "reload what you are showing". Stable,
+    // because a new identity here would tear down and reconnect the event stream.
+    onNotice: noticeWasSeen,
+  });
 
   // Opening a conversation reads it; anything newer elsewhere stays badged.
   useEffect(() => {
@@ -124,7 +134,7 @@ export function App(): JSX.Element {
       />
 
       {view === "admin" ? (
-        <AdminPanel />
+        <AdminPanel approvalsTick={approvalsTick} />
       ) : (
         <ConversationView api={api} conversation={selected} messages={messages} me={me} onSend={send} />
       )}

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState, type JSX } from "react";
 import type { DiscoveredModel, NewAgentInput } from "../api/client.ts";
-import type { Agent, AgentTokenRecord, MemoryView } from "../api/types.ts";
+import type { Agent, AgentTokenRecord, ApprovalRecord, MemoryView } from "../api/types.ts";
 import { useSession } from "../state/session.tsx";
 
 /** Admin surfaces: LLM user management and their memory (SPEC §1, §5, §6). */
-export function AdminPanel(): JSX.Element {
+export function AdminPanel({ approvalsTick = 0 }: { approvalsTick?: number }): JSX.Element {
   const { api } = useSession();
-  const [tab, setTab] = useState<"agents" | "memory">("agents");
+  const [tab, setTab] = useState<"agents" | "memory" | "approvals">("agents");
+  const [pendingApprovals, setPendingApprovals] = useState(0);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [error, setError] = useState<string | null>(null);
 
@@ -23,6 +24,26 @@ export function AdminPanel(): JSX.Element {
     void load();
   }, [load]);
 
+  // The badge has to be right before the tab is ever opened, so it polls too: notices are nudges, not
+  // a guarantee.
+  useEffect(() => {
+    let cancelled = false;
+    const poll = (): void => {
+      void api
+        .approvals("pending")
+        .then((result) => {
+          if (!cancelled) setPendingApprovals(result.pending);
+        })
+        .catch(() => undefined);
+    };
+    poll();
+    const timer = setInterval(poll, 30_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [api, approvalsTick]);
+
   return (
     <section className="flex min-w-0 flex-1 flex-col">
       <header className="flex items-center gap-4 border-b border-line bg-surface px-5 py-2.5">
@@ -33,11 +54,19 @@ export function AdminPanel(): JSX.Element {
         <Tab active={tab === "memory"} onClick={() => setTab("memory")}>
           Memory
         </Tab>
+        <Tab active={tab === "approvals"} onClick={() => setTab("approvals")}>
+          Approvals
+          {pendingApprovals > 0 ? (
+            <span className="ml-1.5 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-semibold text-black">{pendingApprovals}</span>
+          ) : null}
+        </Tab>
       </header>
 
       {error ? <p className="border-b border-danger/40 bg-danger/10 px-5 py-2 text-xs text-danger">{error}</p> : null}
 
-      {tab === "agents" ? <AgentsTab agents={agents} onChanged={() => void load()} /> : <MemoryTab agents={agents} />}
+      {tab === "agents" ? <AgentsTab agents={agents} onChanged={() => void load()} /> : null}
+      {tab === "memory" ? <MemoryTab agents={agents} /> : null}
+      {tab === "approvals" ? <ApprovalsTab onCount={setPendingApprovals} tick={approvalsTick} /> : null}
     </section>
   );
 }
@@ -443,6 +472,119 @@ function TokensPanel({ agent, onClose }: { agent: Agent; onClose: () => void }):
       </button>
     </div>
   );
+}
+
+/**
+ * The approval inbox and tool audit trail. Pending calls sit at the top of their agent's queue until
+ * someone answers, so the arguments are shown in full: a decision made blind is not a decision.
+ */
+function ApprovalsTab({ onCount, tick }: { onCount: (count: number) => void; tick: number }): JSX.Element {
+  const { api } = useSession();
+  const [filter, setFilter] = useState<"pending" | "decided" | "all">("pending");
+  const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
+  const [notes, setNotes] = useState<Record<number, string>>({});
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .approvals(filter)
+      .then((result) => {
+        if (cancelled) return;
+        setApprovals(result.approvals);
+        onCount(result.pending);
+      })
+      .catch((cause: unknown) => !cancelled && setError(cause instanceof Error ? cause.message : "failed to load approvals"));
+    return () => {
+      cancelled = true;
+    };
+  }, [api, filter, onCount, tick]);
+
+  const decide = async (record: ApprovalRecord, decision: "approve" | "deny"): Promise<void> => {
+    try {
+      const result = await api.decideApproval(record.id, decision, notes[record.id] ?? "");
+      setError(result.warning ?? null);
+      const refreshed = await api.approvals(filter);
+      setApprovals(refreshed.approvals);
+      onCount(refreshed.pending);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "the decision did not land");
+    }
+  };
+
+  return (
+    <div className="flex-1 overflow-y-auto p-5">
+      <div className="mb-3 flex items-center gap-2 text-xs">
+        {(["pending", "decided", "all"] as const).map((option) => (
+          <button
+            key={option}
+            onClick={() => setFilter(option)}
+            className={`rounded-full border px-3 py-1 ${filter === option ? "border-accent text-ink" : "border-line text-muted hover:text-ink"}`}
+          >
+            {option}
+          </button>
+        ))}
+      </div>
+
+      {error !== null ? <p className="mb-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">{error}</p> : null}
+
+      {approvals.length === 0 ? (
+        <p className="text-sm text-muted">{filter === "pending" ? "Nothing is waiting on you." : "No tool calls to show."}</p>
+      ) : (
+        <ul className="space-y-3">
+          {approvals.map((record) => (
+            <li key={record.id} className={`rounded-xl border p-4 ${record.approvalState === "pending" ? "border-accent/60 bg-accent/5" : "border-line bg-surface"}`}>
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <span className="text-sm font-semibold">{record.agentName}</span>
+                <code className="rounded bg-canvas px-1.5 py-0.5 font-mono text-xs text-accent">{record.toolName}</code>
+                {record.roomName !== null ? <span className="text-xs text-muted">in #{record.roomName}</span> : null}
+                <span className="ml-auto text-[11px] text-muted">{new Date(record.requestedAt).toLocaleString()}</span>
+              </div>
+
+              <pre className="mt-2 max-h-40 overflow-auto rounded-lg bg-canvas p-2 font-mono text-[11px] leading-relaxed text-muted">
+                {prettyArguments(record.argumentsJson)}
+              </pre>
+
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-muted">
+                {record.approvalState === "pending" ? (
+                  <>
+                    <input
+                      value={notes[record.id] ?? ""}
+                      onChange={(event) => setNotes((current) => ({ ...current, [record.id]: event.target.value }))}
+                      placeholder="reason (shown to the model if you refuse)"
+                      className="min-w-0 flex-1 rounded-lg border border-line bg-canvas px-2 py-1 text-xs outline-none focus:border-accent"
+                    />
+                    <button onClick={() => void decide(record, "approve")} className="rounded-lg bg-accent px-3 py-1 font-medium text-black">
+                      approve
+                    </button>
+                    <button onClick={() => void decide(record, "deny")} className="rounded-lg border border-danger/50 px-3 py-1 text-danger">
+                      deny
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span className={record.approvalState === "approved" ? "text-guest" : "text-danger"}>{record.approvalState}</span>
+                    {record.outcome !== null ? <span>ran: {record.outcome}</span> : null}
+                    {record.durationMs !== null ? <span>{record.durationMs} ms</span> : null}
+                    {record.decisionNote !== null && record.decisionNote !== "" ? <span className="italic">“{record.decisionNote}”</span> : null}
+                  </>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** Arguments are stored as JSON text; show them readable, or raw if a model said something odd. */
+function prettyArguments(value: string): string {
+  try {
+    return JSON.stringify(JSON.parse(value), null, 2);
+  } catch {
+    return value;
+  }
 }
 
 function emptyDraft(): NewAgentInput {

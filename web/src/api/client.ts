@@ -1,7 +1,7 @@
 // Thin typed fetch wrapper. The guest session rides an HttpOnly cookie, so every request is sent
 // with `credentials: "include"`; admin calls additionally carry the shared bearer token, which the
 // server checks before the cookie and resolves to the admin participant.
-import type { AgentTokenRecord, Agent, AgentConfig, Conversation, MemoryView, Message, Participant, Room } from "./types.ts";
+import type { AgentTokenRecord, ApprovalRecord, Agent, AgentConfig, Conversation, MemoryView, Message, Participant, Room } from "./types.ts";
 
 export class ApiError extends Error {
   constructor(
@@ -95,6 +95,14 @@ export function createApiClient(options: ClientOptions = {}) {
       request<AgentTokenRecord & { token: string }>(`/agents/${agentId}/tokens`, { method: "POST", body: JSON.stringify({ label }), admin: true }),
     revokeAgentToken: (agentId: string, tokenId: number) =>
       request<{ ok: boolean }>(`/agents/${agentId}/tokens/${tokenId}`, { method: "DELETE", admin: true }),
+    approvals: (state: "pending" | "decided" | "all" = "pending") =>
+      request<{ approvals: ApprovalRecord[]; pending: number }>(`/approvals?state=${state}`, { admin: true }),
+    decideApproval: (id: number, decision: "approve" | "deny", note = "") =>
+      request<{ approval: ApprovalRecord; delivered: boolean; warning?: string }>(`/approvals/${id}/decision`, {
+        method: "POST",
+        body: JSON.stringify({ decision, note }),
+        admin: true,
+      }),
     memory: (agentId: string, options: { all?: boolean } = {}) =>
       request<MemoryView>(`/agents/${agentId}/memory${options.all ? "?all=1" : ""}`, { admin: true }),
     discoverModels: async (baseUrl: string, apiKeyRef?: string | null) => {

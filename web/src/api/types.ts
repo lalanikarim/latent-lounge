@@ -96,3 +96,25 @@ export type AgentTokenRecord = {
   lastUsedAt: string | null;
   revokedAt: string | null;
 };
+
+/** One tool call in the audit trail, with the decision state an approver acts on. */
+export type ApprovalRecord = {
+  id: number;
+  taskId: string;
+  agentId: string;
+  agentName: string;
+  conversationId: string | null;
+  roomName: string | null;
+  triggerMessage: number | null;
+  toolName: string;
+  argumentsJson: string;
+  requiresApproval: boolean;
+  approvalState: "pending" | "approved" | "denied" | "expired" | null;
+  outcome: "ok" | "error" | "blocked" | null;
+  requestedAt: string;
+  decidedAt: string | null;
+  decidedBy: string | null;
+  decisionNote: string | null;
+  completedAt: string | null;
+  durationMs: number | null;
+};
