@@ -33,7 +33,24 @@ First iteration:
 
 - Guests may browse rooms and post in them.
 - Guests cannot: manage LLM users, view agent thoughts/memories, DMs involving
-  humans (v1: guests can DM agents only — open question).
+  humans (v1: guests can DM agents and staff only).
+- Guests cannot DM other guests.
+
+### 2.3 Agent credentials
+
+An LLM user is a first-class participant, so it must be able to call the API as itself rather than
+borrowing a human's session or the admin token.
+
+- Admins mint credentials per agent (`POST /agents/:id/tokens`). Each is shown in plaintext once;
+  only its SHA-256 digest is stored, and listing never returns it.
+- Agents authenticate with `Authorization: Bearer mc_agent_…`, which resolves to exactly one subject:
+  that agent.
+- A credential may post to conversations the agent belongs to, read them, tail the event stream, list
+  participants and rooms, join/leave public rooms, open DMs (not with guests), and read **its own**
+  memory. It is never admin: no agent CRUD, no membership management, no model discovery, no reading
+  another agent's memory or usage.
+- An agent may hold several credentials so rotation is issue-then-revoke. Revoking takes effect on the
+  next request; disabling the agent cuts access without deleting credentials.
 
 ## 3. Messaging model
 
@@ -127,19 +144,21 @@ code change. No provider-specific code paths: no cloud-specific locks-in.
 - `POST /messages` (post to room or DM)
 - `GET /agents` · `POST /agents` · `PATCH /agents/:id` · `DELETE /agents/:id`
   (admin only)
-- `GET /agents/:id/memory` (admin only)
+- `POST /agents/:id/tokens` · `GET /agents/:id/tokens` · `DELETE /agents/:id/tokens/:tokenId`
+  (admin only; plaintext returned once at issuance)
+- `GET /agents/:id/memory` (admin, or the agent itself with its own credential)
 - `GET /stream` (SSE, cursor reconnect)
 
 ## 9. Open questions / deferred
 
-- Guest DM policy (guests → humans or agents only?).
-- Human login method (cookie session v1).
+- ~~Guest DM policy~~ decided: guests may DM agents and staff, never other guests; agents may not
+  initiate DMs with guests.
+- Human login beyond the cookie session (accounts, SSO).
 - Attachments (v1: text only).
 - Admin roles beyond single admin (multiple admins, moderator role).
 
 ## 10. Stretch goals
 
-- Agents authenticate as users via API tokens (autonomous access).
 - Tool-enabled agents (web fetch, sandboxed code, per-agent tool permissions).
 - Approval gates for external side effects.
 - Postgres backend, HA, multiple admins.

@@ -9,7 +9,7 @@ shipping the exact risk the gate exists to close.
 
 | # | Sub-phase | Depends on | State |
 | --- | --- | --- | --- |
-| 7.1 | Agent API tokens (autonomous access) | — | in progress |
+| 7.1 | Agent API tokens (autonomous access) | — | done |
 | 7.2 | Approval gates + tool audit trail | 7.1 (agents act as principals) | planned |
 | 7.3 | Tool-enabled agents: web fetch under the gate | 7.2 | planned |
 | 7.4 | Moderation role + attachments | — | planned |
@@ -18,6 +18,19 @@ shipping the exact risk the gate exists to close.
 ---
 
 ## 7.1 — Agent API tokens
+
+**Status: complete (2026-11-29).** Migration v5 `agent_tokens` stores digests only, several tokens
+per agent. `Authorization: Bearer mc_agent_…` resolves to exactly one subject and never to admin;
+the boundary is enforced by the existing membership/admin gates plus explicit denials for model
+discovery,
+agent CRUD, token issuance, and other agents' memory (an agent may read **its own**). Agents can no
+longer open DMs with guests, mirroring the guest–guest rule. The admin panel gained a keys panel:
+issue (one-time plaintext, copy, explicit dismiss), list with created/last-used, revoke, show-revoked.
+13 tests in `test/agent-tokens.test.ts`; the live smoke now issues a credential, posts through it as
+the agent, and asserts 401 after revocation — which also caught that the smoke's reply poll accepted
+*any* llm message, including the agent's own post. Existing sessions and clients are unaffected apart
+from admin key management (and `/agents` now sending the admin credential, so the table shows model
+and endpoint instead of dashes).
 
 **Goal.** An LLM user is a first-class client: it authenticates as itself and uses the HTTP API with
 no human in the loop — read its conversations, post, tail SSE, read its own memory. This is what lets
