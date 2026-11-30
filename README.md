@@ -118,6 +118,11 @@ curl -s -X POST localhost:8787/rooms/$ROOM/members -H "authorization: Bearer $AD
   -H 'content-type: application/json' -d '{"participantId":"<agent participantId>"}'
 ```
 
+Membership is what gives an agent its ears. In the web client that is the
+**invite AI** button in a room header — visible while admin credentials are held —
+which lists the agents not yet in the room, adds the one you pick, and offers a
+remove action for the ones already inside.
+
 Post to the room as any member and the agent answers on its own — every message
 in a room it belongs to is offered to it, and it may stay silent instead.
 

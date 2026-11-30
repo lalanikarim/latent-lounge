@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type JSX } from "react";
 import type { ApiClient } from "../api/client.ts";
 import type { Conversation, Message, Participant } from "../api/types.ts";
+import { AgentInvite } from "./AgentInvite.tsx";
 import { Composer } from "./Composer.tsx";
 import { MessageList } from "./MessageList.tsx";
 
@@ -12,6 +13,8 @@ export type ConversationViewProps = {
   onSend: (body: string, attachments: string[]) => Promise<void>;
   /** May remove messages and mute here (moderator or admin). */
   canModerate?: boolean;
+  /** May change who is in this room. Admin-only server-side, so the control is gated the same way. */
+  canManageAgents?: boolean;
   onRemoveMessage?: ((message: Message) => void) | undefined;
   onRestoreMessage?: ((message: Message) => void) | undefined;
   onRename?: ((name: string) => void) | undefined;
@@ -27,6 +30,7 @@ export function ConversationView({
   me,
   onSend,
   canModerate = false,
+  canManageAgents = false,
   onRemoveMessage,
   onRestoreMessage,
   onRename,
@@ -36,8 +40,9 @@ export function ConversationView({
   const [members, setMembers] = useState<Participant[]>([]);
   const [mutedIds, setMutedIds] = useState<Set<string>>(new Set());
   const [showModeration, setShowModeration] = useState(false);
-  /** Bumped when the moderation panel opens and after a mute/unmute, so it never offers a stale choice. */
-  const [moderationTick, setModerationTick] = useState(0);
+  const [showInvite, setShowInvite] = useState(false);
+  /** Bumped whenever the roster may have moved (panel opened, mute, invite), so neither view is stale. */
+  const [rosterTick, setRosterTick] = useState(0);
 
   useEffect(() => {
     if (conversation === undefined) {
@@ -61,7 +66,7 @@ export function ConversationView({
     return () => {
       cancelled = true;
     };
-  }, [api, conversation, moderationTick]);
+  }, [api, conversation, rosterTick]);
 
   // The mute list is only fetched where it can be acted on; ordinary members learn their own state
   // from the conversation list instead.
@@ -82,7 +87,7 @@ export function ConversationView({
     return () => {
       cancelled = true;
     };
-  }, [api, conversation, canModerate, moderationTick]);
+  }, [api, conversation, canModerate, rosterTick]);
 
   const rename = useCallback(() => {
     if (conversation === undefined || onRename === undefined) return;
@@ -131,6 +136,23 @@ export function ConversationView({
             <span className="text-[11px] text-muted">{conversation.kind === "room" ? "no members yet" : ""}</span>
           )}
 
+          {canManageAgents && conversation.kind === "room" ? (
+            <button
+              type="button"
+              onClick={() => {
+                setShowInvite((open) => {
+                  // Opening refetches the roster: someone else may have invited or removed an agent.
+                  if (!open) setRosterTick((tick) => tick + 1);
+                  return !open;
+                });
+              }}
+              className={`mr-1 rounded border px-1.5 py-0.5 text-[10px] ${showInvite ? "border-accent text-accent" : "border-line text-muted hover:border-accent hover:text-accent"}`}
+              title="Invite an agent to this room"
+            >
+              invite AI
+            </button>
+          ) : null}
+
           {canModerate && conversation.kind === "room" ? (
             <>
               <button type="button" onClick={rename} className="rounded border border-line px-1.5 py-0.5 text-[10px] text-muted hover:border-accent hover:text-accent" title="Rename this room">
@@ -141,7 +163,7 @@ export function ConversationView({
                 onClick={() => {
                   setShowModeration((open) => {
                     // Opening the panel refetches: someone may have joined since this view was rendered.
-                    if (!open) setModerationTick((tick) => tick + 1);
+                    if (!open) setRosterTick((tick) => tick + 1);
                     return !open;
                   });
                 }}
@@ -154,6 +176,15 @@ export function ConversationView({
           ) : null}
         </div>
       </header>
+
+      {showInvite && canManageAgents && conversation.kind === "room" ? (
+        <AgentInvite
+          api={api}
+          roomId={conversation.id}
+          members={members}
+          onChanged={() => setRosterTick((tick) => tick + 1)}
+        />
+      ) : null}
 
       {showModeration && canModerate && conversation.kind === "room" ? (
         <div className="border-b border-line bg-surface-raised/40 px-4 py-2">
@@ -173,7 +204,7 @@ export function ConversationView({
                     // state from before the mute and would flip the button back.
                     onClick={() => {
                       void Promise.resolve(muted ? onUnmute?.(member.id) : onMute?.(member.id)).finally(() =>
-                        setModerationTick((tick) => tick + 1),
+                        setRosterTick((tick) => tick + 1),
                       );
                     }}
                     className={`rounded-lg border px-2 py-1 text-[11px] ${muted ? "border-danger/50 text-danger" : "border-line text-muted hover:border-danger hover:text-danger"}`}

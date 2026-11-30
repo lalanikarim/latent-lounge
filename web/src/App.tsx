@@ -10,7 +10,10 @@ import { chatReducer, initialChatState, visibleMessages, type PendingMessage } f
 import { useSession } from "./state/session.tsx";
 
 export function App(): JSX.Element {
-  const { api, me, ready } = useSession();
+  // `adminEnabled` is whether admin credentials are held, not who `/session` reports: the browser's
+  // identity stays the guest session and the bearer rides only on admin calls. So role checks that gate
+  // admin-only actions have to consult it — `me.isAdmin` never turns true in this client by design.
+  const { api, me, ready, adminEnabled } = useSession();
   const [state, dispatch] = useReducer(chatReducer, initialChatState);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [view, setView] = useState<"chat" | "admin">("chat");
@@ -239,6 +242,7 @@ export function App(): JSX.Element {
           me={me}
           onSend={send}
           canModerate={canModerate}
+          canManageAgents={adminEnabled || me.isAdmin === true}
           onRemoveMessage={(message) => void removeMessage(message)}
           onRestoreMessage={(message) => void restoreMessage(message)}
           onRename={(name) => void renameRoom(name)}
