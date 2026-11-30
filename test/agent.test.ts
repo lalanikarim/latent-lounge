@@ -552,3 +552,72 @@ describe("remember tool (agent-written memory)", () => {
     expect(store.listAgentNotes(agent.id, { state: "all" })).toHaveLength(8);
   });
 });
+
+describe("turn accounting", () => {
+  beforeEach(async () => {
+    runtime = await createAgentRuntime({
+      store,
+      bus,
+      dataDir: dir,
+      autoTrigger: false,
+      settings: { retry: { enabled: false } },
+    });
+  });
+
+  const setup = (name: string) => {
+    const human = store.createParticipant({ kind: "human", displayName: "Karim" });
+    const participant = store.createAgent({ displayName: name, persona: "", baseUrl: mock.baseUrl, modelId: "test-model" }).participant;
+    const room = store.createRoom({ name: "lobby", createdBy: human.id });
+    store.join(participant.id, room.id);
+    return { human, participant, room };
+  };
+
+  it("records a replied turn with the model and duration", async () => {
+    const { human, participant, room } = setup("Nova");
+    mock.enqueue({ content: "here you go" });
+    await runtime.runTurn(participant.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "answer" }));
+
+    const turns = store.listAgentTurns(participant.id);
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.outcome).toBe("replied");
+    expect(turns[0]?.modelId).toBe("test-model");
+    expect(turns[0]?.conversationId).toBe(room.id);
+    expect(turns[0]?.attempt).toBe(1);
+    expect(turns[0]!.durationMs).toBeGreaterThanOrEqual(0);
+
+    const usage = store.agentUsage(participant.id);
+    expect(usage.turns).toBe(1);
+    expect(usage.replied).toBe(1);
+    expect(usage.since).not.toBeNull();
+  });
+
+  it("records silence and failure as distinct outcomes", async () => {
+    const { human, participant, room } = setup("Quiet");
+    mock.enqueue({ content: SILENCE_TOKEN });
+    await runtime.runTurn(participant.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "chatter" }));
+
+    mock.failWhenEmpty(true);
+    const failing = store.createAgent({ displayName: "Fails", persona: "", baseUrl: mock.baseUrl, modelId: "test-model" }).participant;
+    store.join(failing.id, room.id);
+    await runtime.runTurn(failing.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "anything" }));
+
+    expect(store.listAgentTurns(participant.id)[0]?.outcome).toBe("silent");
+    expect(store.agentUsage(failing.id).failed).toBe(1);
+  });
+
+  it("counts one row per attempt when a turn is retried", async () => {
+    const { human, participant, room } = setup("Retry");
+    mock.failWhenEmpty(true);
+    const trigger = store.postMessage({ conversationId: room.id, authorId: human.id, body: "will fail twice" });
+    await runtime.runTurn(participant.id, trigger); // attempt 1 fails
+    mock.failWhenEmpty(false);
+    mock.enqueue({ content: "finally" });
+    await runtime.runTurn(participant.id, trigger); // attempt 2 succeeds
+
+    const turns = store.listAgentTurns(participant.id);
+    expect(turns.map((turn) => [turn.attempt, turn.outcome])).toEqual([
+      [2, "replied"],
+      [1, "failed"],
+    ]);
+  });
+});

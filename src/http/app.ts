@@ -1,6 +1,7 @@
 // HTTP application: routing, request validation, SSE delivery. The store is the only source of
 // truth; this layer never mutates state outside a store call.
 import { serveStatic } from "@hono/node-server/serve-static";
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Hono, type Context } from "hono";
@@ -113,6 +114,9 @@ export function createApp(deps: AppDeps): Hono {
   const auth = (): AuthDeps => ({ store, tokens, adminToken: config.ADMIN_TOKEN, adminParticipantId: deps.adminParticipantId });
   const principal = (c: Context): Principal => requirePrincipal(c, auth());
 
+  const startedAt = Date.now();
+  let activeStreams = 0;
+
   // Two budgets: chat posting gets its own so a chatty participant cannot exhaust the shared one
   // used for sign-ups and room churn (or vice versa).
   const messageLimit = createRateLimiter({ perMinute: config.RATE_LIMIT_MESSAGES_PER_MINUTE });
@@ -135,23 +139,67 @@ export function createApp(deps: AppDeps): Hono {
     return response;
   });
 
-  // Baseline headers on every response. `finally` so error replies carry them too — a 404 leaked
-  // into a frame is still a clickjacking surface.
+  // One place for everything derived from a finished response: baseline security headers, a request
+  // id for correlating client and server logs, and the structured access log. It runs in `finally` so
+  // error replies get them too — a 404 rendered inside someone else's frame is still clickjacking.
   app.use("*", async (c, next) => {
+    const requestId = randomBytes(5).toString("hex");
+    const started = performance.now();
+    const credential = c.req.header("authorization")?.toLowerCase().startsWith("bearer ")
+      ? "bearer"
+      : c.req.header("cookie")
+        ? "cookie"
+        : "anon";
+
     try {
       await next();
     } finally {
+      const path = c.req.path;
+      const status = c.res.status;
+
+      c.res.headers.set("x-request-id", requestId);
       for (const [name, value] of Object.entries(SECURITY_HEADERS)) c.res.headers.set(name, value);
       if (c.res.headers.get("content-type")?.includes("text/html")) c.res.headers.set("content-security-policy", CONTENT_SECURITY_POLICY);
       // Chat content is private and cursor-driven: never let a shared cache hold it. The SSE stream
       // sets its own no-transform policy, so it keeps that.
-      if (isApiPath(c.req.path) && !c.req.path.startsWith("/stream")) c.res.headers.set("cache-control", "no-store");
+      if (isApiPath(path) && !path.startsWith("/stream")) c.res.headers.set("cache-control", "no-store");
+
+      // One JSON line per request at debug level, and for failures at any level above `error`'s
+      // silence. Credentials are never logged — only that a request carried one. Long-lived SSE
+      // connections and bundle assets are skipped so the interesting traffic stays readable.
+      const report = config.LOG_LEVEL === "debug" || (status >= 400 && config.LOG_LEVEL !== "error") || status >= 500;
+      if (report && !path.startsWith("/stream") && !path.startsWith("/assets/")) {
+        const line = JSON.stringify({
+          msg: "request",
+          level: status >= 500 ? "error" : status >= 400 ? "warn" : "info",
+          requestId,
+          method: c.req.method,
+          path,
+          status,
+          durationMs: Math.round(performance.now() - started),
+          auth: credential,
+        });
+        if (status >= 500) console.error(line);
+        else if (status >= 400) console.warn(line);
+        else console.log(line);
+      }
     }
   });
 
   // ---- health -----------------------------------------------------------------
 
-  app.get("/healthz", (c) => c.json({ ok: true, latestMessageId: store.latestMessageId() }));
+  // Liveness plus the handful of operational counters an operator actually looks at. Nothing here
+  // identifies participants or secrets.
+  app.get("/healthz", (c) =>
+    c.json({
+      ok: true,
+      latestMessageId: store.latestMessageId(),
+      uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
+      agents: store.listAgents().filter((agent) => agent.enabled).length,
+      pendingTurns: store.pendingAgentReplies().length,
+      streams: activeStreams,
+    }),
+  );
 
   // ---- sessions ---------------------------------------------------------------
 
@@ -427,6 +475,26 @@ export function createApp(deps: AppDeps): Hono {
     });
   });
 
+  /**
+   * Turn accounting for one agent (admin only): totals, per-room spend, and recent turns. Token
+   * counts are whatever the provider reported — local servers often report zero, which is shown as
+   * zero rather than estimated. `?window=24h|7d` limits the totals; recent turns are always returned.
+   */
+  app.get("/agents/:id/usage", (c) => {
+    requireAdmin(c, auth());
+    const agentId = c.req.param("id");
+    if (!store.getAgent(agentId)) throw new HttpError(404, "no such agent");
+    const window = c.req.query("window");
+    const hours = window === "24h" ? 24 : window === "7d" ? 168 : undefined;
+    return c.json({
+      agentId,
+      totals: store.agentUsage(agentId, hours ? { since: new Date(Date.now() - hours * 3_600_000) } : {}),
+      window: window ?? "all",
+      byRoom: store.agentUsageByRoom(agentId),
+      recent: store.listAgentTurns(agentId, 25),
+    });
+  });
+
   // ---- realtime ---------------------------------------------------------------
 
   /**
@@ -443,6 +511,7 @@ export function createApp(deps: AppDeps): Hono {
     const canSee = (message: Message): boolean => store.isMember(who.participantId, message.conversationId);
     const encode = new TextEncoder();
 
+    activeStreams += 1;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         let closed = false;
@@ -479,7 +548,9 @@ export function createApp(deps: AppDeps): Hono {
 
         // Cleanup runs when the client disconnects and the stream is cancelled.
         const cleanup = (): void => {
+          if (closed) return;
           closed = true;
+          activeStreams = Math.max(0, activeStreams - 1);
           unsubscribe();
           clearInterval(heartbeat);
         };

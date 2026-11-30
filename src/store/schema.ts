@@ -156,6 +156,28 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX agent_notes_by_agent ON agent_notes (agent_id, distilled_at, id);
     `,
   },
+  {
+    version: 4,
+    // Operational accounting, not chat history: one row per agent turn so an operator can see spend
+    // and failures. Never read by the agents themselves.
+    sql: `
+      CREATE TABLE agent_turns (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id        TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL,
+        trigger_message INTEGER NOT NULL,
+        attempt         INTEGER NOT NULL,
+        model_id        TEXT NOT NULL DEFAULT '',
+        outcome         TEXT NOT NULL CHECK (outcome IN ('replied', 'silent', 'failed')),
+        duration_ms     INTEGER NOT NULL DEFAULT 0,
+        input_tokens    INTEGER NOT NULL DEFAULT 0,
+        output_tokens   INTEGER NOT NULL DEFAULT 0,
+        total_tokens    INTEGER NOT NULL DEFAULT 0,
+        created_at      TEXT NOT NULL
+      );
+      CREATE INDEX agent_turns_by_agent ON agent_turns (agent_id, id);
+    `,
+  },
 ];
 
 /** Apply pending migrations inside transactions and record their version. */

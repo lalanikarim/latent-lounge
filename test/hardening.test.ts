@@ -194,3 +194,37 @@ describe("response headers", () => {
     expect(failure.headers.get("x-content-type-options")).toBe("nosniff");
   });
 });
+
+describe("operational visibility", () => {
+  it("reports turn accounting to admins only", async () => {
+    const { app, store } = makeApp();
+    const agentId = store.createAgent({ displayName: "Nova", persona: "", baseUrl: "http://127.0.0.1:9/v1", modelId: "m" }).participant.id;
+    const room = store.createRoom({ name: "lobby", createdBy: store.listParticipants()[0]!.id });
+    for (const [outcome, tokens] of [["replied", 30], ["silent", 5], ["failed", 0]] as const) {
+      store.recordAgentTurn({ agentId, conversationId: room.id, triggerMessage: 1, attempt: 1, modelId: "m", outcome, durationMs: 120, totalTokens: tokens });
+    }
+
+    const usage = (await (await app.request(`/agents/${agentId}/usage`, { headers: bearer(ADMIN_TOKEN) })).json()) as {
+      totals: { turns: number; replied: number; silent: number; failed: number; totalTokens: number };
+      byRoom: { roomName: string; turns: number }[];
+      recent: unknown[];
+    };
+    expect(usage.totals).toMatchObject({ turns: 3, replied: 1, silent: 1, failed: 1, totalTokens: 35 });
+    expect(usage.byRoom[0]).toMatchObject({ roomName: "lobby", turns: 3 });
+    expect(usage.recent).toHaveLength(3);
+
+    const guest = await signIn(app);
+    const denied = await app.request(`/agents/${agentId}/usage`, { headers: bearer(guest) });
+    expect(denied.status).toBe(403);
+  });
+
+  it("exposes operational counters and a request id without leaking identity", async () => {
+    const { app } = makeApp();
+    const health = (await (await app.request("/healthz")).json()) as Record<string, unknown>;
+    expect(health).toMatchObject({ ok: true, agents: 0, pendingTurns: 0, streams: 0 });
+    expect(typeof health.uptimeSeconds).toBe("number");
+
+    const res = await app.request("/healthz");
+    expect(res.headers.get("x-request-id")).toMatch(/^[0-9a-f]{10}$/);
+  });
+});
