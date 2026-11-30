@@ -3,7 +3,16 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-export type MockCompletion = { content?: string; delayMs?: number; status?: number };
+/** A scripted assistant turn: text, a tool call, or both. */
+export type MockToolCall = { id: string; name: string; arguments: Record<string, unknown> };
+
+export type MockCompletion = {
+  content?: string;
+  /** Emitted as OpenAI-style streaming `tool_calls` deltas with a `tool_calls` finish reason. */
+  toolCalls?: MockToolCall[];
+  delayMs?: number;
+  status?: number;
+};
 
 export type MockOpenAI = {
   baseUrl: string;
@@ -63,8 +72,21 @@ export async function startMockOpenAI(defaultReply = "hello from the model"): Pr
           })}\n\n`;
 
         res.write(chunk({ role: "assistant" }, null));
-        res.write(chunk({ content: next.content ?? "" }, null));
-        res.write(chunk({}, "stop"));
+        if (next.content) res.write(chunk({ content: next.content }, null));
+        // Tool calls stream as per-index deltas; arguments arrive as a JSON string.
+        for (const [index, call] of (next.toolCalls ?? []).entries()) {
+          res.write(
+            chunk(
+              {
+                tool_calls: [
+                  { index, id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments) } },
+                ],
+              },
+              null,
+            ),
+          );
+        }
+        res.write(chunk({}, next.toolCalls?.length ? "tool_calls" : "stop"));
         res.write("data: [DONE]\n\n");
         res.end();
       };
