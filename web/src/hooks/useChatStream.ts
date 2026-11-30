@@ -4,7 +4,7 @@
 import { useEffect } from "react";
 import type { Dispatch } from "react";
 import type { Message } from "../api/types.ts";
-import type { StreamNotice } from "../api/notices.ts";
+import type { StreamConversationEvent, StreamNotice } from "../api/notices.ts";
 import type { ChatAction } from "../state/chat.ts";
 
 export type StreamOptions = {
@@ -18,11 +18,16 @@ export type StreamOptions = {
    * one costs a refetch, not a gap.
    */
   onNotice?: ((notice: StreamNotice) => void) | undefined;
+  /**
+   * A moderation change in a conversation this client can see. Like notices, these are nudges: the
+   * reaction is to refetch what is on screen, and missing one costs freshness rather than correctness.
+   */
+  onConversationEvent?: ((event: StreamConversationEvent) => void) | undefined;
 };
 
 const MAX_BACKOFF_MS = 15_000;
 
-export function useChatStream({ after, dispatch, enabled, onNotice }: StreamOptions): void {
+export function useChatStream({ after, dispatch, enabled, onNotice, onConversationEvent }: StreamOptions): void {
   // `onNotice` participates in the effect's identity, so callers must pass a stable callback: an
   // inline arrow would tear down and reconnect the event stream on every render.
   useEffect(() => {
@@ -60,6 +65,10 @@ export function useChatStream({ after, dispatch, enabled, onNotice }: StreamOpti
         onNotice?.(JSON.parse((event as MessageEvent<string>).data) as StreamNotice);
       });
 
+      source.addEventListener("conversation", (event) => {
+        onConversationEvent?.(JSON.parse((event as MessageEvent<string>).data) as StreamConversationEvent);
+      });
+
       source.addEventListener("error", () => {
         source?.close();
         if (closed) return;
@@ -77,5 +86,5 @@ export function useChatStream({ after, dispatch, enabled, onNotice }: StreamOpti
       if (retryTimer !== undefined) clearTimeout(retryTimer);
       source?.close();
     };
-  }, [after, dispatch, enabled, onNotice]);
+  }, [after, dispatch, enabled, onNotice, onConversationEvent]);
 }

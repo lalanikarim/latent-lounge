@@ -11,12 +11,33 @@ export type Notice =
   | { readonly type: "approval_requested"; readonly approvalId: number; readonly agentId: string; readonly toolName: string }
   | { readonly type: "approval_decided"; readonly approvalId: number; readonly decision: "approved" | "denied" };
 
+/**
+ * Changes to a conversation that are not new messages: a message removed or restored, someone muted, a
+ * room renamed. Like notices these carry no cursor — they are nudges telling a client that what it is
+ * looking at is stale, and the fix is a refetch. Delivered only to members of the conversation concerned,
+ * so a removal does not announce itself to the whole server.
+ */
+export type ConversationEvent =
+  | { readonly type: "message_removed"; readonly conversationId: string; readonly messageId: number; readonly removedByName: string; readonly reason: string }
+  | { readonly type: "message_restored"; readonly conversationId: string; readonly messageId: number }
+  | { readonly type: "participant_muted"; readonly conversationId: string; readonly participantId: string }
+  | { readonly type: "participant_unmuted"; readonly conversationId: string; readonly participantId: string }
+  | { readonly type: "room_renamed"; readonly conversationId: string; readonly name: string }
+  /**
+   * A room exists now that did not a moment ago. Unlike the others this one is not membership-scoped:
+   * nobody has joined yet, and the room browser is open to every signed-in participant anyway. Without
+   * it, a new room appears in other people's sidebars only when they happen to reload.
+   */
+  | { readonly type: "room_created"; readonly conversationId: string; readonly name: string };
+
 export type BusListener = (message: Message) => void;
 export type NoticeListener = (notice: Notice) => void;
+export type ConversationEventListener = (event: ConversationEvent) => void;
 
 export class MessageBus {
   #listeners = new Set<BusListener>();
   #noticeListeners = new Set<NoticeListener>();
+  #conversationListeners = new Set<ConversationEventListener>();
 
   publish(message: Message): void {
     for (const listener of this.#listeners) {
@@ -37,6 +58,21 @@ export class MessageBus {
         this.#noticeListeners.delete(listener);
       }
     }
+  }
+
+  publishConversationEvent(event: ConversationEvent): void {
+    for (const listener of this.#conversationListeners) {
+      try {
+        listener(event);
+      } catch {
+        this.#conversationListeners.delete(listener);
+      }
+    }
+  }
+
+  subscribeConversationEvents(listener: ConversationEventListener): () => void {
+    this.#conversationListeners.add(listener);
+    return () => this.#conversationListeners.delete(listener);
   }
 
   subscribeNotices(listener: NoticeListener): () => void {

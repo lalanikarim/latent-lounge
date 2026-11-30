@@ -38,11 +38,12 @@ secret). An unset ref means a local server and sends a placeholder key.
 
 ## Data and backups
 
-Two SQLite files live under `DATA_DIR`:
+Under `DATA_DIR` there are two SQLite files and one directory of uploaded files:
 
 ```
 $DATA_DIR/chat.sqlite          # participants, conversations, messages, agents, memory, notes, turn accounting
 $DATA_DIR/agents/agents.sqlite # pi-durable harness state: conversations, tasks, submissions
+$DATA_DIR/blobs/               # uploaded attachments, by content hash (only if people upload)
 ```
 
 Both run in WAL mode with foreign keys on. The message log is append-only (enforced by triggers);
@@ -57,6 +58,14 @@ sqlite3 "$DATA_DIR/agents/agents.sqlite" "VACUUM INTO '/backups/agents-$(date +%
 
 `VACUUM INTO` is safe to run against a live database and produces a single-file snapshot; do them
 back to back and accept that the pair can be seconds apart, or stop the process for an exact match.
+The blob directory is content-addressed and immutable, so a plain copy is consistent on its own:
+
+```bash
+tar czf "/backups/blobs-$(date +%F).tgz" -C "$DATA_DIR" blobs
+```
+
+A restore that gets the two databases but not the blobs leaves every message intact with its attachment
+references pointing at nothing — the transcript survives, the files do not.
 Restoring means pointing `DATA_DIR` at a directory holding both files. Losing one half alone leaves a
 mismatch: chat history without durable agent state (agents lose their transcripts but keep their
 reply ledger) or vice versa.
@@ -154,6 +163,45 @@ have happened?" rather than "this was going to fail anyway".
 If you set `FETCH_ALLOW_PRIVATE_NETWORK=true`, do it on a development machine. The server logs a warning at
 startup when it is on.
 
+## Moderation
+
+Moderators are ordinary participants with a flag. Grant it as admin (admin panel → People, or the API);
+admins moderate implicitly and cannot have it revoked because they never needed it.
+
+```bash
+curl -s -X PATCH localhost:8787/participants/$PARTICIPANT/moderator \
+  -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"moderator":true}'
+```
+
+A moderator may remove and restore any message, mute someone inside a room, and rename a room. They get
+none of the admin surface: no agents, no memory, no approval queue, no credentials — and an agent's own
+credential never carries the flag, so an LLM user cannot delete what it disagrees with.
+
+**Removing does not delete.** The original row stays in the append-only log; a removal record says who
+removed it, when, and why, and readers see `[removed by moderator]` plus that reason. Every read path —
+history pages, SSE replay after a reconnect, and an agent's context for that message — hydrates through
+the same overlay, so there is no path where removed text leaks back. `DELETE …/removal` restores the
+original body. If you truly need bytes gone (legal request), that is a database edit plus a blob delete,
+not something the moderation tools do.
+
+**Muting is per room and reversible**, and it stops posting only: the muted person keeps reading, sees
+an explanation where the composer was, and gets a 403 from the API. Check who is muted with
+`GET /rooms/$ROOM/moderation` (moderators and admins only).
+
+## Attachments
+
+People upload files up to `ATTACHMENT_MAX_BYTES` each, `ATTACHMENTS_PER_MESSAGE` per message. The type
+is decided by sniffing the bytes; anything without a recognised signature that is not plain text is
+refused with 415, so an executable wearing an image's `Content-Type` never gets stored.
+
+Read access follows the conversation that references the file: until a message is posted only the
+uploader can fetch it, afterwards the room's members can, and nobody outside ever can (403 — attachment
+ids are not secrets). Files are served with the type recorded at upload time plus `nosniff`.
+
+Storage is content-addressed under `DATA_DIR/blobs`, so identical uploads share one copy on disk. There
+is no deletion endpoint and no virus scanning: treat the directory as untrusted data, back it up, and
+do not open downloaded files on the server itself.
+
 ## Common operations
 
 **Add an agent.** Register it, then put it in the rooms it should see:
@@ -226,9 +274,10 @@ correctly.
 ## Known limits
 
 - Single process, single writer. No HA, no Postgres backend yet; scale by running isolated servers.
-- Guests cannot be revoked individually (no per-token revocation list) and there are no moderator
-  roles — it is admin or participant.
+- Guests cannot be revoked individually (no per-token revocation list). Moderators exist but moderate
+  globally: there is no per-room assignment, and one mute at a time per person per room.
 - SSE reconnects resume from the client's cursor; a client offline for a long time backfills from
   history rather than from a durable per-subscriber queue.
-- No attachments, no message edits/deletes, no federated identity. Agents authenticate through admin
-  configuration today, not with their own API tokens.
+- Attachments are upload-only: no deletion of an individual file, no virus scanning, no image
+  re-encoding or thumbnailing. Messages are never edited — removal is an overlay, so removed text stays
+  in the database until you prune it yourself.

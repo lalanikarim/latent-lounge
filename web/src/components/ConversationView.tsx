@@ -1,4 +1,4 @@
-import { useEffect, useState, type JSX } from "react";
+import { useCallback, useEffect, useState, type JSX } from "react";
 import type { ApiClient } from "../api/client.ts";
 import type { Conversation, Message, Participant } from "../api/types.ts";
 import { Composer } from "./Composer.tsx";
@@ -9,12 +9,35 @@ export type ConversationViewProps = {
   conversation: Conversation | undefined;
   messages: Message[];
   me: Participant;
-  onSend: (body: string) => Promise<void>;
+  onSend: (body: string, attachments: string[]) => Promise<void>;
+  /** May remove messages and mute here (moderator or admin). */
+  canModerate?: boolean;
+  onRemoveMessage?: ((message: Message) => void) | undefined;
+  onRestoreMessage?: ((message: Message) => void) | undefined;
+  onRename?: ((name: string) => void) | undefined;
+  onMute?: ((participantId: string) => void | Promise<void>) | undefined;
+  onUnmute?: ((participantId: string) => void | Promise<void>) | undefined;
 };
 
 /** One conversation: header with members, transcript, composer. */
-export function ConversationView({ api, conversation, messages, me, onSend }: ConversationViewProps): JSX.Element {
+export function ConversationView({
+  api,
+  conversation,
+  messages,
+  me,
+  onSend,
+  canModerate = false,
+  onRemoveMessage,
+  onRestoreMessage,
+  onRename,
+  onMute,
+  onUnmute,
+}: ConversationViewProps): JSX.Element {
   const [members, setMembers] = useState<Participant[]>([]);
+  const [mutedIds, setMutedIds] = useState<Set<string>>(new Set());
+  const [showModeration, setShowModeration] = useState(false);
+  /** Bumped when the moderation panel opens and after a mute/unmute, so it never offers a stale choice. */
+  const [moderationTick, setModerationTick] = useState(0);
 
   useEffect(() => {
     if (conversation === undefined) {
@@ -23,6 +46,7 @@ export function ConversationView({ api, conversation, messages, me, onSend }: Co
     }
     if (conversation.kind === "dm") {
       setMembers(conversation.peer ? [conversation.peer] : []);
+      setMutedIds(new Set());
       return;
     }
     let cancelled = false;
@@ -37,7 +61,34 @@ export function ConversationView({ api, conversation, messages, me, onSend }: Co
     return () => {
       cancelled = true;
     };
-  }, [api, conversation]);
+  }, [api, conversation, moderationTick]);
+
+  // The mute list is only fetched where it can be acted on; ordinary members learn their own state
+  // from the conversation list instead.
+  useEffect(() => {
+    if (conversation === undefined || !canModerate || conversation.kind !== "room") {
+      setMutedIds(new Set());
+      return;
+    }
+    let cancelled = false;
+    api
+      .roomModeration(conversation.id)
+      .then((muted) => {
+        if (!cancelled) setMutedIds(new Set(muted.map((entry) => entry.participantId)));
+      })
+      .catch(() => {
+        if (!cancelled) setMutedIds(new Set());
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, conversation, canModerate, moderationTick]);
+
+  const rename = useCallback(() => {
+    if (conversation === undefined || onRename === undefined) return;
+    const name = window.prompt("Room name", conversation.title);
+    if (name !== null && name.trim() !== "" && name.trim() !== conversation.title) onRename(name.trim());
+  }, [conversation, onRename]);
 
   if (conversation === undefined) {
     return (
@@ -48,33 +99,111 @@ export function ConversationView({ api, conversation, messages, me, onSend }: Co
   }
 
   const title = conversation.kind === "room" ? `# ${conversation.title}` : conversation.title;
+  const isMutedHere = conversation.muted === true;
 
   return (
     <section className="flex min-w-0 flex-1 flex-col">
       <header className="flex items-center justify-between gap-4 border-b border-line bg-surface px-4 py-2.5">
         <h2 className="truncate text-sm font-semibold">{title}</h2>
-        {members.length > 0 ? (
-          <ul className="hidden items-center gap-1.5 md:flex" aria-label="members">
-            {members.slice(0, 8).map((member) => (
-              <li
-                key={member.id}
-                title={`${member.displayName} (${member.kind})`}
-                className={`rounded px-1.5 py-0.5 text-[10px] ${
-                  member.kind === "llm" ? "bg-agent/15 text-agent" : member.kind === "guest" ? "bg-guest/15 text-guest" : "bg-accent/15 text-accent"
-                }`}
+        <div className="flex items-center gap-2">
+          {members.length > 0 ? (
+            <ul className="hidden items-center gap-1.5 md:flex" aria-label="members">
+              {members.slice(0, 8).map((member) => (
+                <li
+                  key={member.id}
+                  title={`${member.displayName} (${member.kind})${mutedIds.has(member.id) ? " — muted" : ""}`}
+                  className={`rounded px-1.5 py-0.5 text-[10px] ${
+                    mutedIds.has(member.id)
+                      ? "bg-danger/15 text-danger line-through"
+                      : member.kind === "llm"
+                        ? "bg-agent/15 text-agent"
+                        : member.kind === "guest"
+                          ? "bg-guest/15 text-guest"
+                          : "bg-accent/15 text-accent"
+                  }`}
+                >
+                  {member.displayName.split(" ")[0]}
+                </li>
+              ))}
+              {members.length > 8 ? <li className="text-[10px] text-muted">+{members.length - 8}</li> : null}
+            </ul>
+          ) : (
+            <span className="text-[11px] text-muted">{conversation.kind === "room" ? "no members yet" : ""}</span>
+          )}
+
+          {canModerate && conversation.kind === "room" ? (
+            <>
+              <button type="button" onClick={rename} className="rounded border border-line px-1.5 py-0.5 text-[10px] text-muted hover:border-accent hover:text-accent" title="Rename this room">
+                rename
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowModeration((open) => {
+                    // Opening the panel refetches: someone may have joined since this view was rendered.
+                    if (!open) setModerationTick((tick) => tick + 1);
+                    return !open;
+                  });
+                }}
+                className={`rounded border px-1.5 py-0.5 text-[10px] ${showModeration ? "border-accent text-accent" : "border-line text-muted hover:border-accent hover:text-accent"}`}
+                title="Room moderation"
               >
-                {member.displayName.split(" ")[0]}
-              </li>
-            ))}
-            {members.length > 8 ? <li className="text-[10px] text-muted">+{members.length - 8}</li> : null}
-          </ul>
-        ) : (
-          <span className="text-[11px] text-muted">{conversation.kind === "room" ? "no members yet" : ""}</span>
-        )}
+                moderation{mutedIds.size > 0 ? ` (${mutedIds.size})` : ""}
+              </button>
+            </>
+          ) : null}
+        </div>
       </header>
 
-      <MessageList messages={messages} meId={me.id} />
-      <Composer onSend={onSend} placeholder={conversation.kind === "room" ? `Message ${conversation.title}` : `Message ${conversation.title}`} />
+      {showModeration && canModerate && conversation.kind === "room" ? (
+        <div className="border-b border-line bg-surface-raised/40 px-4 py-2">
+          <p className="mb-1.5 text-[11px] text-muted">Muting stops someone posting in this room. They keep reading, and they are told.</p>
+          <ul className="flex flex-wrap gap-1.5">
+            {/* Yourself is not on the list: muting the moderator who is holding the mute button is
+                never what this control means, and the server refuses it anyway. */}
+            {members
+              .filter((member) => member.id !== me.id)
+              .map((member) => {
+              const muted = mutedIds.has(member.id);
+              return (
+                <li key={member.id}>
+                  <button
+                    type="button"
+                    // Reload the list only after the call settles: refetching mid-flight reads the
+                    // state from before the mute and would flip the button back.
+                    onClick={() => {
+                      void Promise.resolve(muted ? onUnmute?.(member.id) : onMute?.(member.id)).finally(() =>
+                        setModerationTick((tick) => tick + 1),
+                      );
+                    }}
+                    className={`rounded-lg border px-2 py-1 text-[11px] ${muted ? "border-danger/50 text-danger" : "border-line text-muted hover:border-danger hover:text-danger"}`}
+                  >
+                    {muted ? `unmute ${member.displayName}` : `mute ${member.displayName}`}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
+
+      <MessageList
+        messages={messages}
+        meId={me.id}
+        actions={
+          canModerate && onRemoveMessage !== undefined && onRestoreMessage !== undefined
+            ? { remove: onRemoveMessage, restore: onRestoreMessage }
+            : undefined
+        }
+      />
+      <Composer
+        key={conversation.id}
+        onSend={onSend}
+        placeholder={conversation.kind === "room" ? `Message ${conversation.title}` : `Message ${conversation.title}`}
+        muted={isMutedHere}
+        canAttach={conversation.kind === "room"}
+        onUpload={async (file) => api.uploadAttachment(file)}
+      />
     </section>
   );
 }

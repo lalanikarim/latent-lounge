@@ -1,6 +1,12 @@
 // Shapes returned by the ModelChat HTTP API. Hand-mirrored from src/store/entities.ts: the client
 // stays a separate deployable and must not import server code.
 
+/** An uploaded file referenced from a message. Bytes live on the server; the id is a content hash. */
+export type Attachment = { id: string; contentType: string; sizeBytes: number };
+
+/** Set on a message a moderator removed. The body readers get is a tombstone, not the original text. */
+export type MessageRemoval = { removedBy: string | null; removedByName: string; reason: string; removedAt: string };
+
 export type ParticipantKind = "guest" | "human" | "llm";
 
 export type Participant = {
@@ -8,6 +14,9 @@ export type Participant = {
   kind: ParticipantKind;
   displayName: string;
   avatarUrl: string | null;
+  /** May remove messages and mute within rooms. Admins hold it implicitly. */
+  isModerator: boolean;
+  isAdmin: boolean;
 };
 
 export type Message = {
@@ -18,6 +27,9 @@ export type Message = {
   authorName: string;
   body: string;
   replyTo: number | null;
+  /** Present when a moderator removed this message; `body` is then the tombstone. */
+  removal?: MessageRemoval | null;
+  attachments?: Attachment[];
   createdAt: string;
 };
 
@@ -37,6 +49,8 @@ export type Conversation = {
   /** Room name, or the other participant's display name for DMs (resolved server-side). */
   title: string;
   peer?: Participant | null;
+  /** The caller is muted here: reads work, posting does not. */
+  muted?: boolean;
 };
 
 export type AgentSummary = { participantId: string; displayName: string; enabled: boolean };

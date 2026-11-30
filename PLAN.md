@@ -275,7 +275,7 @@ Broken out with design sketches, exit criteria and ordering rationale in
 - **7.1** ✅ Agents authenticate as users via API tokens (no human login).
 - **7.2** ✅ Approval gates for external side effects + tool audit trail — deliberately *before* tools.
 - **7.3** ✅ Tool-enabled agents: web fetch under the gate (per-agent host policy, SSRF guards).
-- **7.4** Moderator role + attachments.
+- **7.4** ✅ Moderator role (remove/restore with tombstone overlay, per-room mute, rename) + content-addressed attachments with byte-sniffed types.
 - **7.5** Postgres / HA spike — research and written go/no-go, not a migration.
 
 ## Cross-cutting rules

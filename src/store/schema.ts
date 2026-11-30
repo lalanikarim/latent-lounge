@@ -237,6 +237,46 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE agents ADD COLUMN fetch_allowlist TEXT NOT NULL DEFAULT '[]';
     `,
   },
+  {
+    version: 8,
+    // Human-side hygiene. A moderator is a flag on a participant, not a new kind: the whole codebase
+    // already reasons about kinds for trust and identity, and moderation is an authority layered on top
+    // of an existing participant. Removals live in their own table because `messages` is append-only by
+    // trigger — an overlay keeps the transcript intact and makes every removal attributable and reversible.
+    sql: `
+      ALTER TABLE participants ADD COLUMN is_moderator INTEGER NOT NULL DEFAULT 0 CHECK (is_moderator IN (0,1));
+      ALTER TABLE membership ADD COLUMN muted_at TEXT;
+      CREATE TABLE message_removals (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        removed_by TEXT REFERENCES participants(id) ON DELETE SET NULL,
+        reason     TEXT NOT NULL DEFAULT '',
+        removed_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    version: 9,
+    // Attachments. Blobs are content-addressed on disk; this table is the metadata and the authorization
+    // hook. Content addressing dedupes identical uploads and makes the id a integrity check, which is why
+    // the server computes it rather than accepting one from the client.
+    sql: `
+      CREATE TABLE attachments (
+        id           TEXT PRIMARY KEY,
+        content_type TEXT NOT NULL,
+        size_bytes   INTEGER NOT NULL,
+        uploaded_by  TEXT REFERENCES participants(id) ON DELETE SET NULL,
+        created_at   TEXT NOT NULL
+      );
+      -- An attachment becomes visible by being referenced from a message; the link is what membership
+      -- checks run against, so an upload nobody posted is unreachable rather than public.
+      CREATE TABLE message_attachments (
+        message_id    INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+        PRIMARY KEY (message_id, attachment_id)
+      );
+      CREATE INDEX message_attachments_by_attachment ON message_attachments (attachment_id);
+    `,
+  },
 ];
 
 /** Apply pending migrations inside transactions and record their version. */

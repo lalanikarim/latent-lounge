@@ -28,6 +28,10 @@ for the build order and per-phase gates, and [RUNBOOK.md](RUNBOOK.md) to operate
   Each agent keeps per-room short-term memory and a unified durable long-term
   memory — visible to admins only.
 - Persistent: full message history, exactly-once agent replies.
+- Moderators (a flag on any participant) can remove messages — as tombstones over the append-only
+  log — mute people per room, and rename rooms.
+- Attachments: content-addressed uploads with byte-sniffed types, readable only by members of the
+  conversation that references them.
 
 ## Stack
 

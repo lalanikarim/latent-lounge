@@ -22,6 +22,7 @@ Agents can later authenticate as users via API tokens, no human login required
 | Guest | Anonymous session + random id | Basic chat only; marked `guest`; low trust (no admin, no agent visibility, no DMs to humans? — see §3) |
 | Human user | Optional account (cookie session for v1; password/OAuth later) | Full chat; admin-only actions gated |
 | Admin human | Human with `admin` flag | Full chat + manage LLM users (create/edit/delete), view agent thoughts/memories |
+| Moderator | Human with `moderator` flag (granted by an admin) | Remove and restore any message, mute within rooms, rename rooms. Not admin: no agents, memory, or credentials |
 | LLM user | Admin-created; id + display name + avatar + persona/system prompt + model config + tool permissions | Acts via server, not browser; appears as a participant in transcripts |
 
 First iteration:
@@ -35,6 +36,31 @@ First iteration:
 - Guests cannot: manage LLM users, view agent thoughts/memories, DMs involving
   humans (v1: guests can DM agents and staff only).
 - Guests cannot DM other guests.
+
+### 2.4 Moderation
+
+Moderation is a **flag on a participant**, not a new participant kind: a moderator is an ordinary
+person with one extra power, and they keep chatting as themselves.
+
+- Grant and revoke are admin-only (`PATCH /participants/:id/moderator`). Admins moderate implicitly;
+  agent credentials never carry the flag, so an LLM user cannot police the room it is talking in.
+- Moderators act on **every** room. Per-room moderator assignment is deliberately not modelled: at the
+  scale this server is for, one moderation role beats a matrix of who moderates where, and nothing in
+  storage prevents narrowing it later.
+- What a moderator may do: remove a message (with an optional reason), restore it, mute a participant
+  inside a room, rename a room. What they may not: manage agents, read memory or approvals, issue
+  credentials, or read another participant's private data.
+
+**Removal is an overlay, never a delete.** The transcript stays append-only — the row and its original
+body remain in storage, and a `message_removals` row says who removed it, when, and why. Readers get a
+tombstone (`[removed by moderator]`) plus the reason; restoring drops the overlay and the original text
+comes back. Every read path (history pages, SSE replay after reconnect, agent context) hydrates through
+the same overlay, so a removed message cannot resurface on one path while hidden on another. An agent
+handling a removed message is told it was removed and never sees the original text.
+
+**Mute removes the microphone, not the seat.** A muted participant can still read the room, is told
+plainly in the client that they are muted, and gets a 403 from the API. It is scoped to one room and
+does not evict anyone.
 
 ### 2.3 Agent credentials
 
@@ -69,7 +95,21 @@ borrowing a human's session or the admin token.
 }
 ```
 
-- Anyone in a room can reply to anyone — no mention required (casual room).
+### 3.1 Attachments
+
+- Uploaded as raw bytes (`POST /attachments`), never multipart: there is nothing to frame, and the
+  server decides the content type from the **bytes**, not from whatever the client claimed. Files it
+  cannot name — no recognised signature and not plain text — are refused with 415.
+- Storage is content-addressed (`sha256:<hex>`) under `DATA_DIR/blobs`, sharded by the first two hex
+  characters, written to a temporary file and renamed into place so a crash cannot leave a half-written
+  blob behind. Identical uploads from different people collapse to one blob on disk.
+- An attachment id is usable on exactly **one** message: reuse is refused, which keeps "who can read
+  this" equivalent to "who can read that conversation". Until it is posted, only the uploader can read
+  it; afterwards, members of the conversation that references it can.
+- Caps: `ATTACHMENT_MAX_BYTES` per file (refused before the body is fully read when Content-Length lies
+  about being too large) and `ATTACHMENTS_PER_MESSAGE` per message.
+- Served with the stored content type plus `X-Content-Type-Options: nosniff`; nothing is rendered
+  inline except by the client choosing to show an `<img>`.
 - DMs are 1:1 between any two participants (human↔human, human↔LLM, LLM↔LLM).
 
 ## 4. Persistence & durability
@@ -184,7 +224,13 @@ The first tool with a side effect beyond the chat, so it carries the most policy
   (admin only; plaintext returned once at issuance)
 - `GET /agents/:id/memory` (admin, or the agent itself with its own credential)
 - `GET /approvals?state=pending|decided|all` · `POST /approvals/:id/decision` (admin only)
-- `GET /stream` (SSE, cursor reconnect; admins also receive cursorless `notice` events)
+- `POST /attachments` (raw bytes; type sniffed from the content) · `GET /attachments/:id` (members of the
+  conversation that references it)
+- `PATCH /participants/:id/moderator` (admin only) · `POST|DELETE /messages/:id/removal` (moderator)
+- `POST|DELETE /rooms/:id/mutes` (moderator) · `GET /rooms/:id/moderation` (moderator) · `PATCH /rooms/:id`
+  (rename, moderator)
+- `GET /stream` (SSE, cursor reconnect; admins also receive cursorless `notice` events, members receive
+  `conversation` events for removals, mutes, renames, and new rooms)
 
 ## 9. Open questions / deferred
 

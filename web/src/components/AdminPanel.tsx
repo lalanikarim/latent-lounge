@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type JSX } from "react";
 import type { DiscoveredModel, NewAgentInput } from "../api/client.ts";
-import type { Agent, AgentTokenRecord, ApprovalRecord, MemoryView } from "../api/types.ts";
+import type { Agent, AgentTokenRecord, ApprovalRecord, MemoryView, Participant } from "../api/types.ts";
 import { useSession } from "../state/session.tsx";
 
 const TOOL_HINTS: Record<string, string> = {
@@ -9,9 +9,15 @@ const TOOL_HINTS: Record<string, string> = {
 };
 
 /** Admin surfaces: LLM user management and their memory (SPEC §1, §5, §6). */
-export function AdminPanel({ approvalsTick = 0 }: { approvalsTick?: number }): JSX.Element {
+export function AdminPanel({
+  approvalsTick = 0,
+  onModeratorChanged,
+}: {
+  approvalsTick?: number;
+  onModeratorChanged?: () => void;
+}): JSX.Element {
   const { api } = useSession();
-  const [tab, setTab] = useState<"agents" | "memory" | "approvals">("agents");
+  const [tab, setTab] = useState<"agents" | "memory" | "approvals" | "people">("agents");
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -65,6 +71,9 @@ export function AdminPanel({ approvalsTick = 0 }: { approvalsTick?: number }): J
             <span className="ml-1.5 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-semibold text-black">{pendingApprovals}</span>
           ) : null}
         </Tab>
+        <Tab active={tab === "people"} onClick={() => setTab("people")}>
+          People
+        </Tab>
       </header>
 
       {error ? <p className="border-b border-danger/40 bg-danger/10 px-5 py-2 text-xs text-danger">{error}</p> : null}
@@ -72,7 +81,94 @@ export function AdminPanel({ approvalsTick = 0 }: { approvalsTick?: number }): J
       {tab === "agents" ? <AgentsTab agents={agents} onChanged={() => void load()} /> : null}
       {tab === "memory" ? <MemoryTab agents={agents} /> : null}
       {tab === "approvals" ? <ApprovalsTab onCount={setPendingApprovals} tick={approvalsTick} /> : null}
+      {tab === "people" ? <PeopleTab onChanged={() => onModeratorChanged?.()} /> : null}
     </section>
+  );
+}
+
+/**
+ * People and their roles. Moderation is a flag rather than a separate account type: a moderator is an
+ * ordinary participant with one extra power, so the toggle lives next to the name it applies to.
+ */
+function PeopleTab({ onChanged }: { onChanged: () => void }): JSX.Element {
+  const { api } = useSession();
+  const [people, setPeople] = useState<Participant[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setPeople(await api.participants());
+      setError(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "failed to load people");
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const toggle = async (person: Participant): Promise<void> => {
+    setBusy(person.id);
+    try {
+      const updated = await api.setModerator(person.id, person.isModerator !== true);
+      setPeople((current) => current.map((entry) => (entry.id === updated.id ? { ...entry, isModerator: updated.isModerator } : entry)));
+      onChanged();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "failed to change role");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto p-5">
+      <p className="mb-3 text-xs text-muted">
+        Moderators can remove messages (a tombstone replaces the text), mute people inside a room, and rename rooms. They are not admins: no agent
+        management, no memory, no credentials.
+      </p>
+      {error !== null ? <p className="mb-3 text-xs text-danger">{error}</p> : null}
+      <table className="w-full text-left text-sm">
+        <thead className="text-[11px] uppercase tracking-wide text-muted">
+          <tr>
+            <th className="pb-2">Name</th>
+            <th className="pb-2">Kind</th>
+            <th className="pb-2">Role</th>
+            <th className="pb-2" />
+          </tr>
+        </thead>
+        <tbody>
+          {people.map((person) => (
+            <tr key={person.id} className="border-t border-line/60">
+              <td className="py-1.5">{person.displayName}</td>
+              <td className="py-1.5 text-xs text-muted">{person.kind}</td>
+              <td className="py-1.5 text-xs">
+                {person.isAdmin === true ? (
+                  <span className="rounded bg-accent/15 px-1.5 py-0.5 text-accent">admin</span>
+                ) : person.isModerator === true ? (
+                  <span className="rounded bg-agent/15 px-1.5 py-0.5 text-agent">moderator</span>
+                ) : (
+                  <span className="text-muted">participant</span>
+                )}
+              </td>
+              <td className="py-1.5 text-right">
+                {person.isAdmin === true ? null : (
+                  <button
+                    type="button"
+                    disabled={busy === person.id}
+                    onClick={() => void toggle(person)}
+                    className="rounded border border-line px-2 py-0.5 text-[11px] text-muted hover:border-accent hover:text-accent disabled:opacity-40"
+                  >
+                    {person.isModerator === true ? "revoke moderator" : "make moderator"}
+                  </button>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

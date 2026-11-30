@@ -36,6 +36,8 @@ function secretsEqual(given: string, expected: string): boolean {
 export type Principal = {
   readonly participantId: string;
   readonly isAdmin: boolean;
+  /** May remove messages and mute within rooms. Admins hold this implicitly. */
+  readonly isModerator: boolean;
   readonly isAgent: boolean;
   readonly via: "session" | "admin-token" | "agent-token";
 };
@@ -123,7 +125,7 @@ export function requirePrincipal(c: Context, deps: AuthDeps): Principal {
 
   if (deps.adminToken && bearer !== undefined && secretsEqual(bearer, deps.adminToken)) {
     if (!deps.adminParticipantId) throw new HttpError(500, "admin participant is not bootstrapped");
-    return { participantId: deps.adminParticipantId, isAdmin: true, isAgent: false, via: "admin-token" };
+    return { participantId: deps.adminParticipantId, isAdmin: true, isModerator: true, isAgent: false, via: "admin-token" };
   }
 
   // An agent credential resolves to exactly one subject: the LLM user it was issued for. The message
@@ -132,7 +134,8 @@ export function requirePrincipal(c: Context, deps: AuthDeps): Principal {
     const subject = deps.store.resolveAgentToken(agentTokenHash(bearer));
     if (!subject) throw new HttpError(401, "invalid or revoked agent token");
     deps.store.touchAgentToken(subject.tokenId);
-    return { participantId: subject.participantId, isAdmin: false, isAgent: true, via: "agent-token" };
+    // Agents are never moderators: moderation is a human judgement about other humans' messages.
+    return { participantId: subject.participantId, isAdmin: false, isModerator: false, isAgent: true, via: "agent-token" };
   }
 
   const token = extractToken(c);
@@ -141,7 +144,13 @@ export function requirePrincipal(c: Context, deps: AuthDeps): Principal {
   if (!participantId) throw new HttpError(401, "invalid or expired session");
   const participant = deps.store.getParticipant(participantId);
   if (!participant) throw new HttpError(403, "session subject no longer exists");
-  return { participantId: participant.id, isAdmin: participant.isAdmin, isAgent: participant.kind === "llm", via: "session" };
+  return {
+    participantId: participant.id,
+    isAdmin: participant.isAdmin,
+    isModerator: participant.isModerator || participant.isAdmin,
+    isAgent: participant.kind === "llm",
+    via: "session",
+  };
 }
 
 /**
