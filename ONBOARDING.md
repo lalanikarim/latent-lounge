@@ -117,7 +117,8 @@ web/src/
   state/chat.ts        chat state as a pure reducer — the file to read first for UI work
   api/client.ts        every call to the server, typed
   hooks/useChatStream.ts  SSE subscription; note the stable-callback requirement below
-  components/          Sidebar, ConversationView, MessageList, Composer, AdminPanel, LoginScreen
+  components/          Sidebar, ConversationView (+ AgentInvite), MessageList, Composer,
+                       AdminPanel, LoginScreen
 test/                  vitest, in-process (app.request) — no ports, no sleeps where avoidable
   fixtures/            child processes for genuine SIGKILL crash tests
 scripts/               spike-load, spike-fanout, spike-durability, ... (see SPIKE-HA.md) and smoke-live.mjs
@@ -151,15 +152,23 @@ Learning these saves you from reverse-engineering intent out of code:
 ## Running the checks
 
 ```bash
-npm test          # 222 server tests, ~7s
-npm run test:web  # 13 web tests (reducer + component)
+npm test          # 229 tests, ~12s — and this one number covers BOTH suites
 npm run lint      # eslint, flat config, covers server and web
 npm run typecheck && npm run typecheck:web
 npm run build && npm run build:web
 ```
 
-CI runs everything above **except `test:web`**, so the web suite has to be run by hand before pushing. (It
-should be in CI; adding it is on the newcomer list below.)
+There is no root vitest config, so `npm test` uses vitest's default glob and picks up `web/test/**` as
+well: 14 files = 11 server + 3 web. Split it when you want to know which side broke:
+
+```bash
+npx vitest run --exclude 'web/**'   # 209 tests — server only
+npm run test:web                    # 20 tests — the workspace's own config
+```
+
+CI runs `npm test`, so **the web suite is covered in CI** despite no explicit `test:web` step. Worth
+knowing before you go looking for a missing CI step — and if anyone adds a root vitest config with an
+explicit `include`, that coverage is what gets lost.
 
 Against a real model endpoint (chat, SSE, memory distillation, and with `MC_SMOKE_TOOL_CALLS=1` a real
 `remember` call recalled in a second room):
@@ -239,7 +248,9 @@ one. Read the row that matches your task.
 | `agent/approvals.ts` | `normalizeToolArguments()` handles string **and** object argument shapes | String arguments were treated as empty, so every gated call looked like it was asking for nothing |
 | `agent/fetch.ts` | Address validation inside the transport's `lookup` | DNS rebinding: check the resolved answer, not the hostname you asked about. Link-local and cloud metadata stay closed even with the dev flag |
 | prompt building | `<untrusted>` region + `escapePromptText`/`escapePromptAttribute` | Delimiters with nonces were guessable; escaping survives. `decodeEntities` re-escapes `<`/`>` for the same reason |
+| `web/src/App.tsx` | Role gates consult `adminEnabled`, not `me.isAdmin` | The browser's identity is always the guest session; the admin bearer rides only on admin calls. So `me.isAdmin` **never** turns true in this client, and gating an admin-only control on it makes the control unreachable |
 | Playwright e2e (guidance) | `{ waitUntil: "domcontentloaded" }`, never `"networkidle"` | SSE holds the connection open, so `networkidle` never fires and the test times out forever |
+| Playwright e2e (guidance) | Wait for state, don't assert on arrival | Panels that fetch on mount render empty first (`loading agents…`), `<option>` nodes are never "visible" in headless Chromium, and a toggle button clicked twice closes what it opened — all three read as product failures |
 | Test helpers (guidance) | Never abandon a `reader.read()` to a timeout | A pending read stays queued on the stream and silently eats the *next* chunk. Pump in the background instead — this first looked like a product bug, and was not |
 
 ## Git workflow here
@@ -260,13 +271,12 @@ machine. If you're setting up a clone, that comes first.
 5. [SPIKE-HA.md](SPIKE-HA.md) — measured ceilings and why Postgres/HA was declined; read before proposing
    either
 
-Two honest caveats on the docs: SPEC §9 still lists attachments and the moderator role as open questions
-(both shipped in 7.4), and CI doesn't run `test:web`. Both are small fixes waiting for someone.
+One honest caveat: SPEC §9 still lists attachments and the moderator role as open questions even though
+both shipped in 7.4. The spec is a design record, not a changelog — PLAN.md is what says what exists.
 
 ## Where a newcomer could start
 
-- Wire `npm run test:web` into CI, and either fix or delete the stale `SCHEMA_VERSION` constant — both are
-  five-minute changes that remove traps.
+- Either fix or delete the stale `SCHEMA_VERSION` constant — a five-minute change that removes a trap.
 - Re-run the headless Chromium pass over the UI. It last ran against 7.4; SSE semantics changed twice since
   (bounded queueing, per-publish membership). Unit tests cover both, but nobody has clicked through it.
   Remember `domcontentloaded`, not `networkidle`.
