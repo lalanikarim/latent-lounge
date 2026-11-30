@@ -37,6 +37,12 @@ type TurnUsage = { input: number; output: number; total: number };
 
 const EMPTY_USAGE: TurnUsage = { input: 0, output: 0, total: 0 };
 
+/** `agent_replies.reply_message` sentinel: discharged without posting a message (silence, or a turn that could not happen). */
+const SETTLED_WITHOUT_REPLY = -1;
+
+/** A reply claim as recorded in `agent_replies`, threaded from accept time through to the turn itself. */
+type ReplyClaim = { requestId: string; attempt: number };
+
 /** What one settled turn produced: `text === null` means retryable failure, not silence. */
 type TurnAnswer = { text: string | null; usage: TurnUsage };
 
@@ -345,12 +351,21 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     return { text: parts.join("").trim(), usage };
   };
 
-  const runTurn = async (agentId: string, trigger: Message): Promise<Message | null> => {
+  const runTurn = async (agentId: string, trigger: Message, acquired?: ReplyClaim): Promise<Message | null> => {
+    // A turn that cannot happen at all is settled rather than left open. Claims are opened when a
+    // trigger is accepted, so an obligation the agent will never discharge — removed from the room,
+    // deleted — has to be closed here or recovery would retry it on every restart forever.
+    const settleWithoutReply = (): null => {
+      options.store.completeAgentReply(agentId, trigger.id, SETTLED_WITHOUT_REPLY);
+      return null;
+    };
+
     // Isolation by construction: an agent that is not a member of the conversation never gets a
     // turn, whatever path asked for one.
-    if (!options.store.isMember(agentId, trigger.conversationId)) return null;
+    if (!options.store.isMember(agentId, trigger.conversationId)) return settleWithoutReply();
+    if (!options.store.getAgent(agentId)) return settleWithoutReply();
 
-    const claim = options.store.claimAgentReply(agentId, trigger.id);
+    const claim = acquired ?? options.store.claimAgentReply(agentId, trigger.id);
     if (!claim) return null; // already answered, deliberately silent, or being handled elsewhere
     const { requestId, attempt } = claim;
 
@@ -427,7 +442,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
 
       if (answer.text === "" || answer.text.toUpperCase() === SILENCE_TOKEN) {
         record("silent", answer.usage);
-        options.store.completeAgentReply(agentId, trigger.id, -1); // settled, deliberately silent
+        options.store.completeAgentReply(agentId, trigger.id, SETTLED_WITHOUT_REPLY); // deliberately silent
         if (memory) afterMemory(agentId, () => memory.record(agentId, trigger, null)); // silence still internalizes
         return null;
       }
@@ -455,12 +470,15 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   // freshly opened attempt id.
   const MAX_RECOVERY_ATTEMPTS = 2;
 
-  const recoverTurn = async (agentId: string, trigger: Message): Promise<Message | null> => {
-    for (let attempt = 0; attempt < MAX_RECOVERY_ATTEMPTS; attempt++) {
-      const posted = await runTurn(agentId, trigger);
+  const recoverTurn = async (agentId: string, trigger: Message, claim: ReplyClaim): Promise<Message | null> => {
+    let next: ReplyClaim | undefined = claim;
+    for (let round = 0; round < MAX_RECOVERY_ATTEMPTS; round += 1) {
+      const posted = await runTurn(agentId, trigger, next);
       if (posted) return posted;
-      // A closed claim means the turn was answered or deliberately silent: nothing to retry.
-      if (!options.store.claimAgentReply(agentId, trigger.id)) return null;
+      // A closed claim means the turn was answered or deliberately silent: nothing to retry. A failed
+      // run opened the next attempt, so this returns a request id pi-durable has not seen.
+      next = options.store.claimAgentReply(agentId, trigger.id) ?? undefined;
+      if (!next) return null;
     }
     return null;
   };
@@ -472,7 +490,8 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       const trigger = options.store.getMessage(pending.triggerMessage);
       if (!trigger) continue;
       requeued += 1;
-      void queueFor(pending.agentId, () => recoverTurn(pending.agentId, trigger)).then((posted) => {
+      const claim: ReplyClaim = { requestId: pending.requestId, attempt: pending.attempt };
+      void queueFor(pending.agentId, () => recoverTurn(pending.agentId, trigger, claim)).then((posted) => {
         if (posted) options.bus.publish(posted);
       });
     }
@@ -481,7 +500,12 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
 
   const handle = (message: Message): void => {
     for (const agent of options.store.respondersFor(message.conversationId, message.authorId ?? "")) {
-      void queueFor(agent.participantId, () => runTurn(agent.participantId, message)).then((posted) => {
+      // Open the obligation here rather than when the turn starts. Accepting a message is a promise that
+      // each responder will see it, and that promise has to be on disk before the response returns —
+      // otherwise triggers queued in memory vanish with the process, silently. Recovery reads these rows.
+      const claim = options.store.claimAgentReply(agent.participantId, message.id);
+      if (!claim) continue; // already answered, or a duplicate delivery of the same trigger
+      void queueFor(agent.participantId, () => runTurn(agent.participantId, message, claim)).then((posted) => {
         if (posted) options.bus.publish(posted);
       });
     }
