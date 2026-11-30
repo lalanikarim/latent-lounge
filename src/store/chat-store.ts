@@ -5,6 +5,7 @@ import {
   AgentConfig,
   AgentNote,
   AgentTurn,
+  AgentTokenRecord,
   type AgentTurnInput,
   type AgentUsage,
   MemoryDocument,
@@ -457,6 +458,66 @@ export class ChatStore {
     this.deleteParticipant(participantId);
   }
 
+  // ---- agent API credentials --------------------------------------------------
+
+  /**
+   * Create a credential for an agent. `tokenHash` is a digest of the token: the plaintext exists
+   * only in the issuance response, so nothing here can hand it back later.
+   */
+  createAgentToken(agentId: string, tokenHash: string, label = ""): AgentTokenRecord {
+    const timestamp = nowIso();
+    const result = this.db
+      .prepare("INSERT INTO agent_tokens (agent_id, label, token_hash, created_at) VALUES (?, ?, ?, ?)")
+      .run(agentId, label, tokenHash, timestamp);
+    return { id: Number(result.lastInsertRowid), agentId, label, createdAt: timestamp, lastUsedAt: null, revokedAt: null };
+  }
+
+  listAgentTokens(agentId: string, options: { includeRevoked?: boolean } = {}): AgentTokenRecord[] {
+    const where = options.includeRevoked ? "" : "AND revoked_at IS NULL";
+    const rows = this.db
+      .prepare(`SELECT * FROM agent_tokens WHERE agent_id = ? ${where} ORDER BY id DESC`)
+      .all(agentId) as Row[];
+    return rows.map(toToken);
+  }
+
+  /**
+   * The subject of a presented credential, or null. Revoked tokens and tokens belonging to a
+   * disabled agent resolve to nothing — disabling an agent cuts its access without deleting
+   * credentials it may legitimately use again later.
+   */
+  resolveAgentToken(tokenHash: string): { participantId: string; tokenId: number } | null {
+    const row = this.db
+      .prepare(
+        `SELECT t.id, t.agent_id FROM agent_tokens t
+         JOIN agents a ON a.participant_id = t.agent_id
+         WHERE t.token_hash = ? AND t.revoked_at IS NULL AND a.enabled = 1`,
+      )
+      .get(tokenHash) as Row | undefined;
+    if (!row) return null;
+    const participant = this.getParticipant(text(row.agent_id));
+    if (!participant || participant.kind !== "llm") return null;
+    return { participantId: participant.id, tokenId: Number(row.id) };
+  }
+
+  /** Stamp last use at most once a minute per token: auth must not become a write loop. */
+  touchAgentToken(tokenId: number, minIntervalMs = 60_000): void {
+    const row = this.db.prepare("SELECT last_used_at FROM agent_tokens WHERE id = ?").get(tokenId) as Row | undefined;
+    if (!row) return;
+    // Stored as an ISO string by nowIso(); typed explicitly because the driver's row type is loose.
+    const stored = row.last_used_at as string | null;
+    const previous = stored === null ? 0 : Date.parse(stored);
+    if (Date.now() - previous < minIntervalMs) return;
+    this.db.prepare("UPDATE agent_tokens SET last_used_at = ? WHERE id = ?").run(nowIso(), tokenId);
+  }
+
+  /** Revoke by id, scoped to the agent so one agent's token cannot be revoked with another's id. */
+  revokeAgentToken(agentId: string, tokenId: number): boolean {
+    const result = this.db
+      .prepare("UPDATE agent_tokens SET revoked_at = ? WHERE id = ? AND agent_id = ? AND revoked_at IS NULL")
+      .run(nowIso(), tokenId, agentId);
+    return Number(result.changes) > 0;
+  }
+
   // ---- durable agent wiring ---------------------------------------------------
 
   /** The durable conversation id mapped to an agent, if one exists. */
@@ -783,5 +844,16 @@ function toTurn(row: Row): AgentTurn {
     outputTokens: Number(row.output_tokens),
     totalTokens: Number(row.total_tokens),
     createdAt: text(row.created_at),
+  });
+}
+
+function toToken(row: Row): AgentTokenRecord {
+  return AgentTokenRecord.parse({
+    id: Number(row.id),
+    agentId: text(row.agent_id),
+    label: text(row.label),
+    createdAt: text(row.created_at),
+    lastUsedAt: strOrNull(row.last_used_at),
+    revokedAt: strOrNull(row.revoked_at),
   });
 }

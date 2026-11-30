@@ -178,6 +178,24 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX agent_turns_by_agent ON agent_turns (agent_id, id);
     `,
   },
+  {
+    version: 5,
+    // Credentials an LLM user authenticates with (SPEC §"agents authenticate as users"). Only a hash
+    // of the token is stored, so a database leak cannot be replayed against the API. An agent may
+    // hold several at once so rotation is issue-then-revoke rather than a downtime window.
+    sql: `
+      CREATE TABLE agent_tokens (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id     TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+        label        TEXT NOT NULL DEFAULT '',
+        token_hash   TEXT NOT NULL UNIQUE,
+        created_at   TEXT NOT NULL,
+        last_used_at TEXT,
+        revoked_at   TEXT
+      );
+      CREATE INDEX agent_tokens_by_agent ON agent_tokens (agent_id, id);
+    `,
+  },
 ];
 
 /** Apply pending migrations inside transactions and record their version. */

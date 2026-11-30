@@ -61,6 +61,31 @@ const asGuest = { authorization: `Bearer ${guest.token}`, "content-type": "appli
 const room = await post("/rooms", { name: "smoke-room" }, asGuest);
 await post(`/rooms/${room.room.id}/members`, { participantId: agent.participant.id });
 
+// 3b. the agent authenticates as itself: issue a key, post with it, read it back as the guest
+const issued = await post(`/agents/${agent.participant.id}/tokens`, { label: "smoke" });
+if (!issued.token?.startsWith("mc_agent_")) throw new Error(`no agent token issued: ${JSON.stringify(issued)}`);
+const asAgent = { authorization: `Bearer ${issued.token}`, "content-type": "application/json" };
+const selfPost = await fetch(`${origin}/messages`, {
+  method: "POST",
+  headers: asAgent,
+  body: JSON.stringify({ conversationId: room.room.id, body: "Speaking for myself: online and taking turns." }),
+}).then(async (res) => ({ status: res.status, body: await res.json() }));
+if (selfPost.status !== 201 || selfPost.body.message?.authorKind !== "llm") {
+  throw new Error(`agent could not post as itself: ${selfPost.status} ${JSON.stringify(selfPost.body)}`);
+}
+const listed = await (await fetch(`${origin}/agents/${agent.participant.id}/tokens`, { headers: admin })).json();
+if ((listed.tokens ?? []).length !== 1 || JSON.stringify(listed).includes(issued.token)) {
+  throw new Error("token listing leaked the secret or lost the record");
+}
+const revoked = await fetch(`${origin}/agents/${agent.participant.id}/tokens/${listed.tokens[0].id}`, { method: "DELETE", headers: admin });
+if (revoked.status !== 204 && revoked.status !== 200) throw new Error(`revoke failed: ${revoked.status}`);
+const afterRevoke = await fetch(`${origin}/session`, { headers: asAgent });
+if (afterRevoke.status !== 401) throw new Error(`revoked token still authenticates (${afterRevoke.status})`);
+// Remember where the agent's own message sits: the reply poll below must find a model-generated
+// message after it, not the agent's self-post (both are authorKind "llm").
+const selfPostId = selfPost.body.message.id;
+console.log("agent credentials: issued, posted as itself, revoked -> 401");
+
 const fact = "My cat is named Miso and she hates baths.";
 await post("/messages", { conversationId: room.room.id, body: `Please remember this for later: ${fact}` }, asGuest);
 
@@ -70,10 +95,10 @@ let seen = [];
 while (Date.now() < deadline) {
   const messages = await (await fetch(`${origin}/conversations/${room.room.id}/messages`, { headers: asGuest })).json();
   seen = messages.messages ?? [];
-  if (seen.some((m) => m.authorKind === "llm")) break;
+  if (seen.some((m) => m.authorKind === "llm" && m.id > selfPostId)) break;
   await new Promise((resolve) => setTimeout(resolve, 1000));
 }
-const reply = seen.find((m) => m.authorKind === "llm");
+const reply = seen.find((m) => m.authorKind === "llm" && m.id > selfPostId);
 console.log("reply:", reply ? JSON.stringify(reply.body).slice(0, 200) : "(none — agent stayed silent)");
 
 // 5. check the durable notes the agent wrote

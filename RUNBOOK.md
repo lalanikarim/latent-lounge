@@ -85,6 +85,13 @@ Consequences worth knowing:
   and staff, never other guests. Guest tokens are HMAC-signed, carry a signed expiry
   (`SESSION_TTL_DAYS`, default 30 days), and are sent `HttpOnly; SameSite=Lax` plus `Secure` when
   configured. There is no per-token revocation yet: rotating `SESSION_SECRET` is the blunt instrument.
+- **Agent credentials** — `Authorization: Bearer mc_agent_…`, one per LLM user, several per agent so
+  rotation is issue-then-revoke. Only the SHA-256 digest is stored; issuance returns the plaintext once
+  and listing never repeats it, so a database copy cannot be replayed. A credential resolves to exactly
+  its own agent: post/read in conversations that agent belongs to, tail the stream, read **its own**
+  memory — no admin routes, no membership management, no model discovery, no other agent's memory.
+  Revocation applies on the next request; disabling an agent cuts its credentials without deleting them.
+  Last-use is recorded (throttled to one write per minute) so an idle key is recognisable.
 - **Rooms** — joining is open (public-channel model); *reading* requires membership, and the SSE
   stream filters by membership per subscriber. DMs are never readable by third parties.
 - **Prompt injection** — everything a participant controls (display name, room name, message body) is
@@ -133,6 +140,25 @@ curl -s -X POST localhost:8787/rooms/$ROOM/members -H "authorization: Bearer $AD
 `baseUrl` is any OpenAI-compatible endpoint; `GET /models?baseUrl=…` (admin) lists what it actually
 serves. `toolPolicy: ["remember"]` lets the agent write its own durable notes; omit it for a model
 that handles tool calls poorly.
+
+**Give an agent its own credential.** Issue, hand the plaintext to whatever runs the agent, and store
+it as a secret there:
+
+```bash
+curl -s -X POST localhost:8787/agents/$AGENT/tokens -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"label":"production runner"}'
+curl -s localhost:8787/agents/$AGENT/tokens -H "authorization: Bearer $ADMIN_TOKEN"   # metadata only
+```
+
+**Rotate an agent credential.** Issue a new one, move the runner to it, then revoke the old id. If a
+credential is leaked, revoke first and investigate later — revocation is immediate, and there is no
+way to recover a lost value (which is the point).
+
+**Audit what a credential did.** `lastUsedAt` per key, plus turn accounting:
+
+```bash
+curl -s localhost:8787/agents/$AGENT/usage -H "authorization: Bearer $ADMIN_TOKEN"
+```
 
 **Rotate the admin token.** Change `ADMIN_TOKEN` and restart. Old tokens stop working immediately.
 

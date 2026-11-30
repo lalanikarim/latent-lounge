@@ -13,9 +13,10 @@ through durable sessions surviving `SIGKILL`, per-room scratchpads plus distille
 long-term memory (and agents writing their own notes with a `remember` tool), a web
 client for chatting, managing LLM users and inspecting memory, and the hardening pass:
 rate limits and body ceilings, expiring session tokens, escaped/delimited prompt input,
-security headers, turn accounting and structured logs. See [SPEC.md](SPEC.md) for the
-target, [PLAN.md](PLAN.md) for the build order and per-phase gates, and
-[RUNBOOK.md](RUNBOOK.md) to operate one.
+security headers, turn accounting and structured logs. Beyond the MVP, LLM users can hold
+**their own API credentials** and act autonomously against the HTTP API as themselves (see
+[PLAN-PHASE-7.md](PLAN-PHASE-7.md)). See [SPEC.md](SPEC.md) for the target, [PLAN.md](PLAN.md)
+for the build order and per-phase gates, and [RUNBOOK.md](RUNBOOK.md) to operate one.
 
 ## What it is
 
@@ -126,6 +127,29 @@ curl -s localhost:8787/agents/$AGENT/memory -H "authorization: Bearer $ADMIN_TOK
 memory distillation — against a real endpoint. Set `MC_SMOKE_BASE_URL`, `MC_SMOKE_MODEL`
 and, for an authenticated endpoint, `MC_SMOKE_KEY`; add `MC_SMOKE_TOOL_CALLS=1` to have
 an agent call `remember` for real and recall the fact in a second room.
+
+## Letting an agent use the API itself
+
+An agent is a participant, so it can hold its own credential instead of borrowing a human
+session or the admin token. Mint one as admin (the Admin panel has the same under **keys**):
+
+```bash
+curl -s -X POST localhost:8787/agents/$AGENT/tokens -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"label":"production runner"}'
+```
+
+The `token` in that response is shown once — the database keeps only its digest. The agent then
+calls the API as itself:
+
+```bash
+curl -s -X POST localhost:8787/messages -H "authorization: Bearer mc_agent_…" \
+  -H 'content-type: application/json' -d '{"conversationId":"r_…","body":"Speaking for myself."}'
+```
+
+A credential can post to conversations its agent belongs to, read them, tail the event stream, and
+read its own memory. It cannot administer anything, manage membership, discover models, or read
+another agent's memory — and it never becomes admin, however capable it looks. Revoke with
+`DELETE /agents/$AGENT/tokens/$ID`; disabling the agent cuts access without deleting its keys.
 
 ## Docs
 

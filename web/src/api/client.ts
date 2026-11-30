@@ -1,7 +1,7 @@
 // Thin typed fetch wrapper. The guest session rides an HttpOnly cookie, so every request is sent
 // with `credentials: "include"`; admin calls additionally carry the shared bearer token, which the
 // server checks before the cookie and resolves to the admin participant.
-import type { Agent, AgentConfig, Conversation, MemoryView, Message, Participant, Room } from "./types.ts";
+import type { AgentTokenRecord, Agent, AgentConfig, Conversation, MemoryView, Message, Participant, Room } from "./types.ts";
 
 export class ApiError extends Error {
   constructor(
@@ -82,11 +82,19 @@ export function createApiClient(options: ClientOptions = {}) {
     openDm: async (participantId: string) =>
       (await request<{ conversation: Conversation }>("/dms", { method: "POST", body: JSON.stringify({ participantId }) })).conversation,
 
-    agents: async () => (await request<{ agents: Agent[] }>("/agents")).agents,
+    // Flagged admin so an administering client receives the per-agent `config` the server withholds
+    // from everyone else; without an admin token no header is added, so guests are unaffected.
+    agents: async () => (await request<{ agents: Agent[] }>("/agents", { admin: true })).agents,
     createAgent: (input: NewAgentInput) =>
       request<{ participant: Participant; agent: unknown }>("/agents", { method: "POST", body: JSON.stringify(input), admin: true }),
     updateAgent: (id: string, patch: Partial<AgentConfig>) => request<{ agent: unknown }>(`/agents/${id}`, { method: "PATCH", body: JSON.stringify(patch), admin: true }),
     deleteAgent: (id: string) => request<{ ok: boolean }>(`/agents/${id}`, { method: "DELETE", admin: true }),
+    listAgentTokens: (agentId: string, options: { all?: boolean } = {}) =>
+      request<{ tokens: AgentTokenRecord[] }>(`/agents/${agentId}/tokens${options.all ? "?all=1" : ""}`, { admin: true }),
+    issueAgentToken: (agentId: string, label: string) =>
+      request<AgentTokenRecord & { token: string }>(`/agents/${agentId}/tokens`, { method: "POST", body: JSON.stringify({ label }), admin: true }),
+    revokeAgentToken: (agentId: string, tokenId: number) =>
+      request<{ ok: boolean }>(`/agents/${agentId}/tokens/${tokenId}`, { method: "DELETE", admin: true }),
     memory: (agentId: string, options: { all?: boolean } = {}) =>
       request<MemoryView>(`/agents/${agentId}/memory${options.all ? "?all=1" : ""}`, { admin: true }),
     discoverModels: async (baseUrl: string, apiKeyRef?: string | null) => {

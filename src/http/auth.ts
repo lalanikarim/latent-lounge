@@ -4,6 +4,7 @@
 // so a guest token only ever grants access to conversations its participant joined.
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Context } from "hono";
+import { agentTokenHash, looksLikeAgentToken } from "./agent-tokens.ts";
 import { type ChatStore } from "../store/index.ts";
 
 export class HttpError extends Error {
@@ -19,7 +20,6 @@ export class HttpError extends Error {
   }
 }
 
-/** Who is making a request: an identified participant (guest or human) or the admin token. */
 /** Constant-time comparison for shared secrets; length differences still leak only length. */
 function secretsEqual(given: string, expected: string): boolean {
   const a = Buffer.from(given);
@@ -28,10 +28,16 @@ function secretsEqual(given: string, expected: string): boolean {
   return timingSafeEqual(a, b);
 }
 
+/**
+ * Who is making a request: a session-bearing participant (human or guest), the admin bearer token, or
+ * an LLM user acting through its own API credential. `isAgent` narrows what routes allow — an agent is
+ * a participant like any other, but never an administrator of the server.
+ */
 export type Principal = {
   readonly participantId: string;
   readonly isAdmin: boolean;
-  readonly via: "session" | "admin-token";
+  readonly isAgent: boolean;
+  readonly via: "session" | "admin-token" | "agent-token";
 };
 
 const COOKIE_NAME = "mc_session";
@@ -117,7 +123,16 @@ export function requirePrincipal(c: Context, deps: AuthDeps): Principal {
 
   if (deps.adminToken && bearer !== undefined && secretsEqual(bearer, deps.adminToken)) {
     if (!deps.adminParticipantId) throw new HttpError(500, "admin participant is not bootstrapped");
-    return { participantId: deps.adminParticipantId, isAdmin: true, via: "admin-token" };
+    return { participantId: deps.adminParticipantId, isAdmin: true, isAgent: false, via: "admin-token" };
+  }
+
+  // An agent credential resolves to exactly one subject: the LLM user it was issued for. The message
+  // never says whether the token was unknown, revoked or belonging to a disabled agent.
+  if (bearer !== undefined && looksLikeAgentToken(bearer)) {
+    const subject = deps.store.resolveAgentToken(agentTokenHash(bearer));
+    if (!subject) throw new HttpError(401, "invalid or revoked agent token");
+    deps.store.touchAgentToken(subject.tokenId);
+    return { participantId: subject.participantId, isAdmin: false, isAgent: true, via: "agent-token" };
   }
 
   const token = extractToken(c);
@@ -126,7 +141,7 @@ export function requirePrincipal(c: Context, deps: AuthDeps): Principal {
   if (!participantId) throw new HttpError(401, "invalid or expired session");
   const participant = deps.store.getParticipant(participantId);
   if (!participant) throw new HttpError(403, "session subject no longer exists");
-  return { participantId: participant.id, isAdmin: participant.isAdmin, via: "session" };
+  return { participantId: participant.id, isAdmin: participant.isAdmin, isAgent: participant.kind === "llm", via: "session" };
 }
 
 /**
