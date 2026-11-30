@@ -112,12 +112,17 @@ Memory has two tiers: a scratchpad per room (recent exchanges plus a summary) an
 one long-term document per agent that older notes distill into. Both are admin-only —
 normal users can only probe what an agent knows by talking to it.
 
+An agent granted the `remember` tool (`toolPolicy: ["remember"]`) also writes its own
+notes instead of waiting for distillation; those notes follow it between rooms.
+
 ```bash
 curl -s localhost:8787/agents/$AGENT/memory -H "authorization: Bearer $ADMIN_TOKEN"
 ```
 
 `scripts/smoke-live.mjs` (`npm run smoke:live`) drives this whole path — chat, SSE,
-memory distillation — against a real endpoint.
+memory distillation — against a real endpoint. Set `MC_SMOKE_BASE_URL`, `MC_SMOKE_MODEL`
+and, for an authenticated endpoint, `MC_SMOKE_KEY`; add `MC_SMOKE_TOOL_CALLS=1` to have
+an agent call `remember` for real and recall the fact in a second room.
 
 ## Docs
 
