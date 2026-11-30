@@ -75,12 +75,20 @@ export function createMemoryExtension(deps: RememberDeps) {
 export type MemoryTools = ReturnType<typeof createMemoryExtension>;
 
 /**
- * What `configure()` should apply for one agent's stored tool policy. Without the policy the
+ * What `configure()` should apply for one agent's stored tool policy. Without the policy the memory
  * extension is removed outright, so the tool never reaches that model's tool list.
+ *
+ * `alwaysOn` extensions are selected for every agent regardless of policy — the approval gate lives
+ * there, because hooks only run for selected extensions and a gate an agent could opt out of is not a
+ * gate.
  */
-export function toolPolicyFor(policy: readonly string[], tools: MemoryTools) {
-  if (policy.includes(REMEMBER_TOOL)) {
-    return { extensions: { add: [tools.extension] }, modelTools: [tools.rememberTool] };
-  }
-  return { extensions: { remove: [tools.extension] } };
+export function toolPolicyFor(
+  policy: readonly string[],
+  tools: MemoryTools,
+  alwaysOn: readonly Parameters<typeof defineExtension>[0][] = [],
+) {
+  const wantsRemember = policy.includes(REMEMBER_TOOL);
+  const add = wantsRemember ? [...alwaysOn, tools.extension] : [...alwaysOn];
+  if (wantsRemember) return { extensions: { add }, modelTools: [tools.rememberTool] };
+  return { extensions: { ...(add.length > 0 ? { add } : {}), remove: [tools.extension] } };
 }

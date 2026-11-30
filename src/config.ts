@@ -43,6 +43,16 @@ const EnvSchema = z.object({
   TRUST_PROXY: booleanFromEnv,
   /** Send the `Secure` cookie attribute. Defaults to on in production; set false for local http. */
   COOKIE_SECURE: booleanFromEnv.optional(),
+  /**
+   * Tool names that may not run until a person approves the call, comma-separated (`fetch_url,send_email`).
+   * Empty means no tool is gated: the mechanism is installed and auditing every call, but nothing waits.
+   */
+  APPROVAL_REQUIRED_TOOLS: z.string().default(""),
+  /**
+   * How long an approval request stays answerable. Silence is not consent, so an unanswered request
+   * refuses the call — this only decides how long a parked call can hold its agent's queue.
+   */
+  APPROVAL_TIMEOUT_MINUTES: z.coerce.number().int().min(1).max(7 * 24 * 60).default(60),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 });
 
@@ -67,4 +77,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   // Unset means "secure in production, plain on http dev"; an explicit value always wins.
   if (config.COOKIE_SECURE === undefined) config.COOKIE_SECURE = config.NODE_ENV === "production";
   return config;
+}
+
+/** The gated tool names from `APPROVAL_REQUIRED_TOOLS`, trimmed and de-duplicated. */
+export function approvalRequiredTools(config: Config): string[] {
+  return [...new Set(config.APPROVAL_REQUIRED_TOOLS.split(",").map((name) => name.trim()).filter((name) => name !== ""))];
 }

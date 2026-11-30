@@ -20,6 +20,7 @@ import type { MessageBus } from "../http/bus.ts";
 import { buildModelCatalog, providerIdFor } from "./models.ts";
 import { createMemoryManager, distillPrompt, type Distiller, type MemoryManager, type MemoryOptions } from "./memory.ts";
 import { createMemoryExtension, toolPolicyFor, type TurnContext } from "./tools.ts";
+import { APPROVAL_SIGNAL, createApprovalGate } from "./approvals.ts";
 
 /** The whole answer must be this token for the agent to stay silent (SPEC §6: participate or not). */
 export const SILENCE_TOKEN = "NO_REPLY";
@@ -91,6 +92,8 @@ export type AgentRuntimeOptions = {
   recoverOnStart?: boolean;
   /** Memory budgets and distillation override; false disables memory entirely. */
   memory?: MemoryOptions & { distiller?: Distiller } | false;
+  /** Approval gates: which tool names need a person first, and how long a request stays answerable. */
+  approvals?: { requireFor?: readonly string[]; timeoutMs?: number };
 };
 
 export type AgentRuntime = {
@@ -99,6 +102,17 @@ export type AgentRuntime = {
   runTurn(agentId: string, trigger: Message): Promise<Message | null>;
   /** Re-run claims that were taken but never completed (crash recovery). Returns how many were re-queued. */
   recoverPending(): Promise<number>;
+  /**
+   * Deliver a human decision to a parked tool call. The audit row is already decided; this wakes the
+   * call, which then runs or refuses. Results follow pi-durable's signal semantics: `delivered` or
+   * `duplicate` mean the agent will act on it, `closed`/`not_found` mean the call is no longer waiting
+   * (deadline passed, or the process that parked it was abandoned) and the answer arrived too late.
+   */
+  deliverApproval(input: {
+    taskId: string;
+    allow: boolean;
+    note?: string | undefined;
+  }): Promise<"delivered" | "duplicate" | "invalid" | "closed" | "not_found">;
   /** Wait until no turn is in flight (tests, shutdown). */
   idle(): Promise<void>;
   stop(): Promise<void>;
@@ -153,6 +167,22 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     remember: (agentId, input) => (memory === null ? { saved: false, id: null } : memory.remember(agentId, input)),
   });
   registry.install(memoryTools.extension);
+
+  // Approval gates (SPEC §approval gates). Installed unconditionally and selected for every agent: a
+  // tool policy an agent could shrink would be a permission the agent holds over its own gate.
+  const approvalTimeoutMs = options.approvals?.timeoutMs ?? 60 * 60_000;
+  const gatedTools = new Set(options.approvals?.requireFor ?? []);
+  const approvalGate = createApprovalGate({
+    store: options.store,
+    requiresApproval: (toolName) => gatedTools.has(toolName),
+    agentForConversation: (conversationId) => options.store.agentIdForDurableConversation(Number(conversationId)) ?? undefined,
+    turnContext: (conversationId) => activeTurns.get(conversationId),
+    timeoutMs: approvalTimeoutMs,
+    onRequest: (record) => {
+      options.bus.publishNotice({ type: "approval_requested", approvalId: record.id, agentId: record.agentId, toolName: record.toolName });
+    },
+  });
+  registry.install(approvalGate.extension);
 
   const harness = await Harness.open(
     storage,
@@ -221,7 +251,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     const model = { provider: providerIdFor(agent.baseUrl, agent.apiKeyRef), modelId: agent.modelId };
     const instructions = `${SYSTEM_INSTRUCTIONS}\n\nYour persona:\n${agent.persona || "(no persona configured)"}`;
     // Tools are per agent (SPEC §6): the policy decides whether the memory extension is selected.
-    const tools = toolPolicyFor(agent.toolPolicy, memoryTools);
+    const tools = toolPolicyFor(agent.toolPolicy, memoryTools, [approvalGate.extension]);
     const existing = options.store.getAgentConversation(agentId);
 
     if (existing !== null) {
@@ -420,6 +450,8 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
         return posted;
       }),
     recoverPending: () => Promise.resolve(runRecovery()),
+    deliverApproval: ({ taskId, allow, note }) =>
+      harness.signal(taskId as never, APPROVAL_SIGNAL, taskId, { allow, note: note ?? "" }, ctx),
     idle: async () => {
       while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
     },

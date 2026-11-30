@@ -196,6 +196,38 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX agent_tokens_by_agent ON agent_tokens (agent_id, id);
     `,
   },
+  {
+    version: 6,
+    // Every model-issued tool call, and — for the tools that need one — the human decision it waits
+    // on (SPEC §"approval gates"). One row per durable tool task, so a call that parks, is replayed
+    // after a crash, or wakes repeatedly still has exactly one audit record. Arguments are kept as
+    // offered: an approver must see what was approved, and after the fact the transcript is the only
+    // other copy. Approval state and execution outcome are separate columns because they answer
+    // different questions: "did a person say yes" and "what happened when it ran".
+    sql: `
+      CREATE TABLE tool_calls (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id           TEXT NOT NULL UNIQUE,
+        agent_id          TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+        conversation_id   TEXT,
+        trigger_message   INTEGER,
+        tool_name         TEXT NOT NULL,
+        arguments_json    TEXT NOT NULL DEFAULT '{}',
+        arguments_hash    TEXT NOT NULL,
+        requires_approval INTEGER NOT NULL DEFAULT 0,
+        approval_state    TEXT CHECK (approval_state IN ('pending','approved','denied','expired')),
+        outcome           TEXT CHECK (outcome IN ('ok','error','blocked')),
+        requested_at      TEXT NOT NULL,
+        decided_at        TEXT,
+        decided_by        TEXT REFERENCES participants(id) ON DELETE SET NULL,
+        decision_note     TEXT,
+        completed_at      TEXT,
+        duration_ms       INTEGER
+      );
+      CREATE INDEX tool_calls_by_agent ON tool_calls (agent_id, id);
+      CREATE INDEX tool_calls_by_state ON tool_calls (approval_state, id);
+    `,
+  },
 ];
 
 /** Apply pending migrations inside transactions and record their version. */
