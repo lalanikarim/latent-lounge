@@ -171,3 +171,14 @@ export type AgentUsage = {
   since: string | null;
   until: string | null;
 };
+
+/** An API credential for an LLM user. The plaintext token is never stored or returned twice. */
+export const AgentTokenRecord = z.object({
+  id: z.number().int(),
+  agentId: z.string(),
+  label: z.string(),
+  createdAt: z.string(),
+  lastUsedAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+});
+export type AgentTokenRecord = z.infer<typeof AgentTokenRecord>;

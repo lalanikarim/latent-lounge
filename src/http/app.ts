@@ -10,6 +10,7 @@ import type { Config } from "../config.ts";
 import { type ChatStore, NewAgentInput, AgentPatch, StoreError, type Message } from "../store/index.ts";
 import { discoverModels, envCredentialResolver } from "../agent/models.ts";
 import { KNOWN_MODEL_TOOLS } from "../agent/tools.ts";
+import { generateAgentToken } from "./agent-tokens.ts";
 import { type MessageBus } from "./bus.ts";
 import { createRateLimiter, clientKey, type RateLimiter } from "./rate-limit.ts";
 import {
@@ -87,6 +88,7 @@ const GuestBody = z.object({ displayName: z.string().trim().min(1).max(40) });
 const RoomBody = z.object({ name: z.string().trim().min(1).max(80) });
 const DmBody = z.object({ participantId: z.string().min(1) });
 const MembershipBody = z.object({ participantId: z.string().min(1) });
+const TokenLabelBody = z.object({ label: z.string().trim().max(60).default("") });
 const MessageBody = z.object({
   conversationId: z.string().min(1),
   body: z.string().trim().min(1).max(4000),
@@ -226,7 +228,7 @@ export function createApp(deps: AppDeps): Hono {
     const who = principal(c);
     const participant = store.getParticipant(who.participantId);
     if (!participant) throw new HttpError(403, "session subject no longer exists");
-    return c.json({ participant, isAdmin: who.isAdmin });
+    return c.json({ participant, isAdmin: who.isAdmin, isAgent: who.isAgent });
   });
 
   // ---- participants -----------------------------------------------------------
@@ -373,11 +375,14 @@ export function createApp(deps: AppDeps): Hono {
     if (body.participantId === who.participantId) throw new HttpError(422, "cannot DM yourself");
     const other = store.getParticipant(body.participantId);
     if (!other) throw new HttpError(404, "no such participant");
-    // Guests are low trust: they may open DMs with agents and staff, never with other guests.
+    // Guests are low trust: they may open DMs with agents and staff, never with other guests. Agents
+    // hold the same boundary in the other direction — an autonomous participant should not be able to
+    // cold-message a guest it has never been introduced to.
     const me = store.getParticipant(who.participantId);
     if (me?.trust === "low" && other.trust === "low") {
       throw new HttpError(403, "guests cannot DM other guests");
     }
+    if (who.isAgent && other.trust === "low") throw new HttpError(403, "agents cannot DM guests");
     return c.json({ conversation: store.getOrCreateDm(who.participantId, other.id) }, 201);
   });
 
@@ -427,6 +432,41 @@ export function createApp(deps: AppDeps): Hono {
     return c.json({ ok: true });
   });
 
+  // ---- agent API credentials (admin issues, agent uses) -------------------------
+
+  /**
+   * Mint a credential an LLM user authenticates with. The plaintext appears in this response and
+   * nowhere else — the database keeps only its digest — so it must be shown once and stored by the
+   * caller. An agent may hold several tokens at once, which makes rotation issue-then-revoke instead
+   * of a window where nothing works.
+   */
+  app.post("/agents/:id/tokens", async (c) => {
+    requireAdmin(c, auth());
+    enforce(writeLimit, "token-issue");
+    const agentId = c.req.param("id");
+    if (!store.getAgent(agentId)) throw new HttpError(404, "no such agent");
+    const body = await parseBody(c, TokenLabelBody, config.MAX_BODY_BYTES);
+
+    const { token, hash } = generateAgentToken();
+    const record = store.createAgentToken(agentId, hash, body.label);
+    return c.json({ token, ...record }, 201);
+  });
+
+  app.get("/agents/:id/tokens", (c) => {
+    requireAdmin(c, auth());
+    const agentId = c.req.param("id");
+    if (!store.getAgent(agentId)) throw new HttpError(404, "no such agent");
+    return c.json({ tokens: store.listAgentTokens(agentId, { includeRevoked: c.req.query("all") === "1" }) });
+  });
+
+  app.delete("/agents/:id/tokens/:tokenId", (c) => {
+    requireAdmin(c, auth());
+    const agentId = c.req.param("id");
+    const revoked = store.revokeAgentToken(agentId, Number(c.req.param("tokenId")));
+    if (!revoked) throw new HttpError(404, "no such token");
+    return c.json({ ok: true });
+  });
+
   /**
    * Model discovery for one OpenAI-compatible endpoint (SPEC §6): the admin UI uses it to offer
    * ids a server actually serves instead of requiring them to be typed from memory.
@@ -453,8 +493,11 @@ export function createApp(deps: AppDeps): Hono {
 
   /** Admin-only introspection into an agent's short and long term memory (SPEC §5). */
   app.get("/agents/:id/memory", (c) => {
-    requireAdmin(c, auth());
+    // Admin sees everything; an agent authenticating with its own credential may read its own memory
+    // and nothing else (SPEC: agents act as themselves, but never inspect another's).
+    const who = principal(c);
     const agentId = c.req.param("id");
+    if (!who.isAdmin && !(who.isAgent && who.participantId === agentId)) throw new HttpError(403, "admin access required");
     if (!store.getAgent(agentId)) throw new HttpError(404, "no such agent");
     return c.json({
       memory: store.getMemory(agentId),
