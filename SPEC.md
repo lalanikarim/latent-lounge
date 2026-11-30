@@ -123,6 +123,23 @@ The agent runtime uses pi-ai's provider layer with a single registered provider
 per (baseUrl, modelId) pair. Switching hosts is a configuration change, never a
 code change. No provider-specific code paths: no cloud-specific locks-in.
 
+### Approval gates and tool audit
+
+A tool that touches something beyond the chat may not run on the agent's own say-so. Operators list
+the gated tools (`APPROVAL_REQUIRED_TOOLS`); a call to one parks until a person answers.
+
+- **Waiting is durable, not held open.** The parked call holds no process and no model request; the
+  decision arrives as a signal, and a restart keeps the call parked with its deadline intact.
+- **Silence is not consent.** An unanswered request refuses the call when `APPROVAL_TIMEOUT_MINUTES`
+  passes. A pending call holds that agent's queue, which is why the timeout exists at all.
+- **A refusal reaches the model**, as a tool error carrying the reason a human gave, so it can adapt
+  instead of silently disappearing or wearing someone down with retries.
+- **Every tool call is audited**: agent, room, trigger message, tool name, arguments as offered,
+  whether approval was required, who decided and when, what happened when it ran, and how long the
+  whole thing took. One row per call, so a call that parks, wakes and replays is still one record.
+- **Deciding is admin-only** in this iteration; the moderator role (7.4) shares the queue without
+  changing its semantics.
+
 ## 7. Architecture
 
 - **Stack**: Node ≥ 22.19 · TypeScript (strict) · Zod schemas · pi-durable ·
@@ -147,7 +164,8 @@ code change. No provider-specific code paths: no cloud-specific locks-in.
 - `POST /agents/:id/tokens` · `GET /agents/:id/tokens` · `DELETE /agents/:id/tokens/:tokenId`
   (admin only; plaintext returned once at issuance)
 - `GET /agents/:id/memory` (admin, or the agent itself with its own credential)
-- `GET /stream` (SSE, cursor reconnect)
+- `GET /approvals?state=pending|decided|all` · `POST /approvals/:id/decision` (admin only)
+- `GET /stream` (SSE, cursor reconnect; admins also receive cursorless `notice` events)
 
 ## 9. Open questions / deferred
 
@@ -160,5 +178,4 @@ code change. No provider-specific code paths: no cloud-specific locks-in.
 ## 10. Stretch goals
 
 - Tool-enabled agents (web fetch, sandboxed code, per-agent tool permissions).
-- Approval gates for external side effects.
 - Postgres backend, HA, multiple admins.

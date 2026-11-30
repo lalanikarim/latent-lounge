@@ -151,6 +151,24 @@ read its own memory. It cannot administer anything, manage membership, discover 
 another agent's memory — and it never becomes admin, however capable it looks. Revoke with
 `DELETE /agents/$AGENT/tokens/$ID`; disabling the agent cuts access without deleting its keys.
 
+## Waiting on a human first
+
+A tool that touches something beyond the chat can be made to ask before it acts. List the tool names
+and restart:
+
+```bash
+APPROVAL_REQUIRED_TOOLS="fetch_url" APPROVAL_TIMEOUT_MINUTES=30 npm start
+```
+
+A call to one of those tools then **parks** — no process held, no model request left open, and a
+restart keeps it parked with its deadline intact. Admins see it under **Administration → Approvals**
+(the badge lights up over the event stream) and approve or deny with a reason. Nobody answers in time?
+The call is refused, because silence is not consent. A refusal reaches the model as a tool error
+carrying the human's reason, so it can adapt instead of retrying.
+
+Whatever happens, every tool call lands in an audit trail: agent, room, arguments as offered, whether
+approval was needed, who decided, what ran, and how long it took.
+
 ## Docs
 
 - [SPEC.md](SPEC.md) — full specification (participants, messaging, agent memory

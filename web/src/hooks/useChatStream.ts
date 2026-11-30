@@ -4,6 +4,7 @@
 import { useEffect } from "react";
 import type { Dispatch } from "react";
 import type { Message } from "../api/types.ts";
+import type { StreamNotice } from "../api/notices.ts";
 import type { ChatAction } from "../state/chat.ts";
 
 export type StreamOptions = {
@@ -11,11 +12,19 @@ export type StreamOptions = {
   after: number;
   dispatch: Dispatch<ChatAction>;
   enabled: boolean;
+  /**
+   * Something happened outside the message log (an approval request arrived). Notices carry no
+   * cursor, so treating them as "reload what you are showing" is the correct reaction — and missing
+   * one costs a refetch, not a gap.
+   */
+  onNotice?: ((notice: StreamNotice) => void) | undefined;
 };
 
 const MAX_BACKOFF_MS = 15_000;
 
-export function useChatStream({ after, dispatch, enabled }: StreamOptions): void {
+export function useChatStream({ after, dispatch, enabled, onNotice }: StreamOptions): void {
+  // `onNotice` participates in the effect's identity, so callers must pass a stable callback: an
+  // inline arrow would tear down and reconnect the event stream on every render.
   useEffect(() => {
     if (!enabled) return;
 
@@ -47,6 +56,10 @@ export function useChatStream({ after, dispatch, enabled }: StreamOptions): void
         dispatch({ type: "message received", message });
       });
 
+      source.addEventListener("notice", (event) => {
+        onNotice?.(JSON.parse((event as MessageEvent<string>).data) as StreamNotice);
+      });
+
       source.addEventListener("error", () => {
         source?.close();
         if (closed) return;
@@ -64,5 +77,5 @@ export function useChatStream({ after, dispatch, enabled }: StreamOptions): void
       if (retryTimer !== undefined) clearTimeout(retryTimer);
       source?.close();
     };
-  }, [after, dispatch, enabled]);
+  }, [after, dispatch, enabled, onNotice]);
 }

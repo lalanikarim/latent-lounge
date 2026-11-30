@@ -38,6 +38,15 @@ export type AppDeps = {
    * (so session cookies stay first-party) and unknown non-API GETs fall back to the app shell.
    */
   staticRoot?: string | undefined;
+  /**
+   * Delivery of an approval decision into the agent runtime. Absent when the server runs without
+   * durable agents, in which case the queue is readable but answering it would be meaningless.
+   */
+  approvals?:
+    | {
+        deliver(taskId: string, allow: boolean, note?: string): Promise<"delivered" | "duplicate" | "invalid" | "closed" | "not_found">;
+      }
+    | undefined;
 };
 
 /**
@@ -89,6 +98,11 @@ const RoomBody = z.object({ name: z.string().trim().min(1).max(80) });
 const DmBody = z.object({ participantId: z.string().min(1) });
 const MembershipBody = z.object({ participantId: z.string().min(1) });
 const TokenLabelBody = z.object({ label: z.string().trim().max(60).default("") });
+const ApprovalDecisionBody = z.object({
+  decision: z.enum(["approve", "deny"]),
+  /** Shown to the model when the call is refused; also part of the audit record. */
+  note: z.string().trim().max(500).default(""),
+});
 const MessageBody = z.object({
   conversationId: z.string().min(1),
   body: z.string().trim().min(1).max(4000),
@@ -538,6 +552,63 @@ export function createApp(deps: AppDeps): Hono {
     });
   });
 
+  // ---- approval queue and tool audit (SPEC §approval gates) -------------------------------
+
+  /**
+   * Tool calls, newest first — the pending ones are the inbox. Admin-only: these rows carry the
+   * arguments a model offered, which can quote anything the agent has been told.
+   */
+  app.get("/approvals", (c) => {
+    requireAdmin(c, auth());
+    const state = c.req.query("state") ?? "pending";
+    if (state !== "pending" && state !== "decided" && state !== "all") throw new HttpError(422, "state must be pending, decided or all");
+    const agentId = c.req.query("agentId");
+    const records = store.listToolCalls({ state, ...(agentId ? { agentId } : {}), limit: Number(c.req.query("limit") ?? 50) });
+    return c.json({
+      approvals: records.map((record) => ({
+        ...record,
+        agentName: store.getParticipant(record.agentId)?.displayName ?? "(removed agent)",
+        roomName: record.conversationId === null ? null : (store.getConversation(record.conversationId)?.name ?? null),
+      })),
+      pending: store.countPendingApprovals(),
+    });
+  });
+
+  /**
+   * Answer one request. The signal is delivered first and the row records it second: if the process
+   * dies between the two, the gate reflects the delivered decision onto the row when the call wakes,
+   * so the audit trail ends up telling the truth either way. A decision that arrives after the call
+   * stopped waiting is kept — a person did decide — but reported as too late rather than as a success.
+   */
+  app.post("/approvals/:id/decision", async (c) => {
+    const who = requireAdmin(c, auth());
+    enforce(writeLimit, `approval:${who.participantId}`);
+    const id = Number(c.req.param("id"));
+    const body = await parseBody(c, ApprovalDecisionBody, config.MAX_BODY_BYTES);
+
+    const record = store.getToolCall(id);
+    if (!record) throw new HttpError(404, "no such tool call");
+    if (!record.requiresApproval) throw new HttpError(422, "this call never needed approval");
+    if (record.approvalState !== "pending") throw new HttpError(409, `already ${record.approvalState}`);
+    if (!deps.approvals) throw new HttpError(503, "no agent runtime is attached to this server");
+
+    const approved = body.decision === "approve";
+    const delivered = await deps.approvals.deliver(record.taskId, approved, body.note);
+    const tooLate = delivered === "closed" || delivered === "not_found";
+    const decided = store.decideToolCall(id, {
+      approved,
+      decidedBy: who.participantId,
+      note: tooLate ? `${body.note} (arrived after the call stopped waiting)`.trim() : body.note,
+    });
+    bus.publishNotice({ type: "approval_decided", approvalId: id, decision: approved ? "approved" : "denied" });
+
+    return c.json({
+      approval: decided ?? record,
+      delivered: !tooLate,
+      ...(tooLate ? { warning: "the call was no longer waiting; the decision is recorded but nothing will run" } : {}),
+    });
+  });
+
   // ---- realtime ---------------------------------------------------------------
 
   /**
@@ -575,6 +646,13 @@ export function createApp(deps: AppDeps): Hono {
           if (canSee(message)) send("message", message);
         }
 
+        // Approval requests are an admin concern; other clients get no notice of them.
+        const unsubscribeNotices = who.isAdmin
+          ? bus.subscribeNotices((notice) => {
+              send("notice", notice);
+            })
+          : undefined;
+
         const unsubscribe = bus.subscribe((message) => {
           if (message.id <= cursor) return; // already covered by the catch-up read
           cursor = message.id;
@@ -595,6 +673,7 @@ export function createApp(deps: AppDeps): Hono {
           closed = true;
           activeStreams = Math.max(0, activeStreams - 1);
           unsubscribe();
+          unsubscribeNotices?.();
           clearInterval(heartbeat);
         };
         c.req.raw.signal.addEventListener("abort", cleanup, { once: true });

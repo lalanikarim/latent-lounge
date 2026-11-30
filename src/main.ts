@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import type { AddressInfo } from "node:net";
 import type { Server as HttpServer } from "node:http";
 import type { ServerType } from "@hono/node-server";
-import { loadConfig, type Config } from "./config.ts";
+import { approvalRequiredTools, loadConfig, type Config } from "./config.ts";
 import { createApp } from "./http/app.ts";
 import { MessageBus } from "./http/bus.ts";
 import { SessionTokens } from "./http/auth.ts";
@@ -55,12 +55,25 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
     bus,
     dataDir: path.join(config.DATA_DIR, "agents"),
     memory: config.MEMORY_MAX_ENTRIES === undefined ? {} : { maxEntries: config.MEMORY_MAX_ENTRIES },
+    approvals: { requireFor: approvalRequiredTools(config), timeoutMs: config.APPROVAL_TIMEOUT_MINUTES * 60_000 },
   });
 
   // Serve the compiled UI from the API origin when it has been built; otherwise run API-only and
   // let the Vite dev server (or a CDN) handle the client.
   const staticRoot = config.WEB_DIST ?? defaultWebDist();
-  const app = createApp({ store, bus, tokens: new SessionTokens(sessionSecret), config, adminParticipantId, staticRoot });
+  const app = createApp({
+    store,
+    bus,
+    tokens: new SessionTokens(sessionSecret),
+    config,
+    adminParticipantId,
+    staticRoot,
+    // Deciding an approval is a durable signal into the agent harness; the HTTP layer gets this one
+    // capability rather than the runtime itself.
+    approvals: {
+      deliver: (taskId, allow, note) => runtime.deliverApproval({ taskId, allow, note }),
+    },
+  });
 
   const server: ServerType = serve({ fetch: app.fetch, hostname: config.HOST, port: config.PORT });
   // `serve` binds asynchronously; wait so an ephemeral port (0) is known before we report it.

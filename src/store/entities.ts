@@ -182,3 +182,30 @@ export const AgentTokenRecord = z.object({
   revokedAt: z.string().nullable(),
 });
 export type AgentTokenRecord = z.infer<typeof AgentTokenRecord>;
+
+/**
+ * One model-issued tool call and, where the tool needs one, the human decision it waits on.
+ * `argumentsJson` is what the model offered: an approver has to see it, and afterwards the audit row
+ * and the transcript are the only copies of what actually ran.
+ */
+export const ToolCallRecord = z.object({
+  id: z.number().int(),
+  /** Durable tool task id — the handle a decision is delivered to. */
+  taskId: z.string(),
+  agentId: z.string(),
+  conversationId: z.string().nullable(),
+  triggerMessage: z.number().int().nullable(),
+  toolName: z.string(),
+  argumentsJson: z.string(),
+  argumentsHash: z.string(),
+  requiresApproval: z.boolean(),
+  approvalState: z.enum(["pending", "approved", "denied", "expired"]).nullable(),
+  outcome: z.enum(["ok", "error", "blocked"]).nullable(),
+  requestedAt: z.string(),
+  decidedAt: z.string().nullable(),
+  decidedBy: z.string().nullable(),
+  decisionNote: z.string().nullable(),
+  completedAt: z.string().nullable(),
+  durationMs: z.number().int().nullable(),
+});
+export type ToolCallRecord = z.infer<typeof ToolCallRecord>;

@@ -6,6 +6,7 @@ import {
   AgentNote,
   AgentTurn,
   AgentTokenRecord,
+  ToolCallRecord,
   type AgentTurnInput,
   type AgentUsage,
   MemoryDocument,
@@ -815,6 +816,114 @@ export class ChatStore {
       .run(at, ...ids);
     return Number(result.changes);
   }
+  // ---- tool calls and approval decisions (SPEC §approval gates) ----------------------------
+
+  /**
+   * Record that a tool call started, or return the existing row for it. Keyed on the durable tool
+   * task id so a gate that runs again on every wake — and a call replayed after a crash — lands one
+   * audit record rather than several. An existing row is never rewritten here: its approval state is
+   * somebody's decision, not this function's business.
+   */
+  recordToolCall(input: {
+    taskId: string;
+    agentId: string;
+    conversationId: string | null;
+    triggerMessage: number | null;
+    toolName: string;
+    argumentsJson: string;
+    argumentsHash: string;
+    requiresApproval: boolean;
+  }): ToolCallRecord {
+    this.db
+      .prepare(
+        `INSERT INTO tool_calls (task_id, agent_id, conversation_id, trigger_message, tool_name, arguments_json, arguments_hash, requires_approval, approval_state, requested_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(task_id) DO NOTHING`,
+      )
+      .run(
+        input.taskId,
+        input.agentId,
+        input.conversationId,
+        input.triggerMessage,
+        input.toolName,
+        input.argumentsJson,
+        input.argumentsHash,
+        input.requiresApproval ? 1 : 0,
+        input.requiresApproval ? "pending" : null,
+        nowIso(),
+      );
+    const record = this.getToolCallByTask(input.taskId);
+    if (!record) throw new Error(`tool call row for task ${input.taskId} disappeared`);
+    return record;
+  }
+
+  getToolCall(id: number): ToolCallRecord | null {
+    const row = this.db.prepare("SELECT * FROM tool_calls WHERE id = ?").get(id) as Row | undefined;
+    return row ? toToolCall(row) : null;
+  }
+
+  getToolCallByTask(taskId: string): ToolCallRecord | null {
+    const row = this.db.prepare("SELECT * FROM tool_calls WHERE task_id = ?").get(taskId) as Row | undefined;
+    return row ? toToolCall(row) : null;
+  }
+
+  /**
+   * Record a human decision on a pending call. Only a still-pending row can be decided, so two
+   * admins answering the same request cannot both take effect: the loser gets null and reports it.
+   */
+  decideToolCall(id: number, input: { approved: boolean; decidedBy: string | null; note?: string }): ToolCallRecord | null {
+    const result = this.db
+      .prepare(
+        `UPDATE tool_calls SET approval_state = ?, decided_at = ?, decided_by = ?, decision_note = ?
+         WHERE id = ? AND approval_state = 'pending'`,
+      )
+      .run(input.approved ? "approved" : "denied", nowIso(), input.decidedBy, input.note ?? "", id);
+    if (result.changes === 0) return null;
+    return this.getToolCall(id);
+  }
+
+  /** Mark a still-pending call expired (its deadline passed before anyone answered). */
+  expireToolCall(taskId: string): ToolCallRecord | null {
+    const result = this.db
+      .prepare(`UPDATE tool_calls SET approval_state = 'expired', decided_at = ?, decision_note = ? WHERE task_id = ? AND approval_state = 'pending'`)
+      .run(nowIso(), "no decision before the deadline", taskId);
+    if (result.changes === 0) return null;
+    const row = this.db.prepare("SELECT * FROM tool_calls WHERE task_id = ?").get(taskId) as Row | undefined;
+    return row ? toToolCall(row) : null;
+  }
+
+  /** Settle what happened when the call ran, and how long the whole thing took. */
+  finishToolCall(taskId: string, outcome: "ok" | "error" | "blocked"): ToolCallRecord | null {
+    const row = this.db.prepare("SELECT requested_at FROM tool_calls WHERE task_id = ?").get(taskId) as Row | undefined;
+    if (!row) return null;
+    const completedAt = new Date();
+    const durationMs = Math.max(0, completedAt.getTime() - Date.parse(text(row.requested_at)));
+    this.db
+      .prepare("UPDATE tool_calls SET outcome = ?, completed_at = ?, duration_ms = ? WHERE task_id = ?")
+      .run(outcome, completedAt.toISOString(), Math.round(durationMs), taskId);
+    return this.getToolCallByTask(taskId);
+  }
+
+  /** Tool calls, newest first. `state` filters the approval queue; `agentId` narrows to one agent. */
+  listToolCalls(options: { state?: "pending" | "decided" | "all"; agentId?: string; limit?: number } = {}): ToolCallRecord[] {
+    const conditions: string[] = [];
+    const args: (string | number)[] = [];
+    if (options.state === "pending") conditions.push("approval_state = 'pending'");
+    else if (options.state === "decided") conditions.push("approval_state IS NOT NULL AND approval_state <> 'pending'");
+    if (options.agentId !== undefined) {
+      conditions.push("agent_id = ?");
+      args.push(options.agentId);
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.db.prepare(`SELECT * FROM tool_calls ${where} ORDER BY id DESC LIMIT ?`).all(...args, options.limit ?? 50) as Row[];
+    return rows.map(toToolCall);
+  }
+
+  /** How many calls are waiting on someone. Cheap enough for a badge and the health endpoint. */
+  countPendingApprovals(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM tool_calls WHERE approval_state = 'pending'").get() as Row | undefined;
+    return row ? Number(row.n) : 0;
+  }
 }
 
 function toNote(row: Row): AgentNote {
@@ -855,5 +964,27 @@ function toToken(row: Row): AgentTokenRecord {
     createdAt: text(row.created_at),
     lastUsedAt: strOrNull(row.last_used_at),
     revokedAt: strOrNull(row.revoked_at),
+  });
+}
+
+function toToolCall(row: Row): ToolCallRecord {
+  return ToolCallRecord.parse({
+    id: Number(row.id),
+    taskId: text(row.task_id),
+    agentId: text(row.agent_id),
+    conversationId: strOrNull(row.conversation_id),
+    triggerMessage: row.trigger_message === null ? null : Number(row.trigger_message),
+    toolName: text(row.tool_name),
+    argumentsJson: text(row.arguments_json),
+    argumentsHash: text(row.arguments_hash),
+    requiresApproval: Number(row.requires_approval) === 1,
+    approvalState: strOrNull(row.approval_state),
+    outcome: strOrNull(row.outcome),
+    requestedAt: text(row.requested_at),
+    decidedAt: strOrNull(row.decided_at),
+    decidedBy: strOrNull(row.decided_by),
+    decisionNote: strOrNull(row.decision_note),
+    completedAt: strOrNull(row.completed_at),
+    durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
   });
 }

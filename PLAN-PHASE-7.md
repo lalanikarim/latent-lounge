@@ -10,7 +10,7 @@ shipping the exact risk the gate exists to close.
 | # | Sub-phase | Depends on | State |
 | --- | --- | --- | --- |
 | 7.1 | Agent API tokens (autonomous access) | — | done |
-| 7.2 | Approval gates + tool audit trail | 7.1 (agents act as principals) | planned |
+| 7.2 | Approval gates + tool audit trail | 7.1 (agents act as principals) | done |
 | 7.3 | Tool-enabled agents: web fetch under the gate | 7.2 | planned |
 | 7.4 | Moderation role + attachments | — | planned |
 | 7.5 | Postgres / HA spike (research, go/no-go) | — | planned |
@@ -80,6 +80,28 @@ an agent running outside ModelChat (a longer-lived autonomous process) participa
 
 ## 7.2 — Approval gates + tool audit
 
+**Status: complete (2026-11-30).** Migration v6 `tool_calls` — one row per durable tool task, with
+approval state and execution outcome as separate columns. The gate is a `beforeTool` hook installed
+unconditionally and selected for every agent, so an agent's own tool policy cannot shrink it; waiting is
+a park (no held process, no open model request) answered by a durable signal. Denial returns a block
+carrying the human's reason, so the model reads a refusal rather than a vanishing tool. Unanswered
+requests expire into refusal. Admin-only queue endpoints plus an inbox tab with badge, arguments in
+full, approve/deny with note, and cursorless `notice` events on the existing stream.
+
+Two decisions worth keeping: **deliver the signal first and record it second**, because if the process
+dies between the two the gate reflects the delivered decision onto the row when the call wakes (the audit
+trail converges either way); and **a pending call holds that agent's queue**, which is what the timeout is
+for — documented rather than engineered around, since an agent answering other rooms mid-decision would
+be a different product.
+
+Verified: 12 tests (`test/approvals.test.ts`) covering park→approve→run, deny→model sees refusal→nothing
+runs, timeout→refusal, ungated calls audited without waiting, notify-once, queue authorization, decider
+attribution, double-decide 409, late decision, no-runtime 503, and stream visibility (admins only) — plus a
+`SIGKILL` test that kills the process while a call is parked and completes it from a fresh runtime. The UI
+was driven end to end against a real server with a gated tool: badge lit by the notice, approve ran the
+tool, the agent replied, decided view showed outcome and duration, no console errors.
+
+
 **Goal.** An external side effect waits for a decision, and every tool call is inspectable after the
 fact. Prerequisite for anything that touches the world beyond the chat.
 
@@ -89,9 +111,13 @@ delivers the signal and the tool resumes or fails. Timeout defaults to deny. `to
 agent, room, tool, arguments hash, decision, latency — the audit trail both the gate and the admin
 panel read.
 
-**Exit criteria.** A side-effecting call blocks until approved; denial surfaces to the model as a
-tool error it can react to; a parked call survives `SIGKILL` and resumes on boot; the audit row shows
-who decided and when.
+**Exit criteria (met).** A side-effecting call blocks until approved ✓; denial surfaces to the model as a
+tool error it can react to ✓; a parked call survives `SIGKILL` and completes when the decision finally
+arrives in a new process ✓; the audit row shows who decided and when ✓.
+
+_Deviation kept on purpose:_ tools are gated by operator configuration (`APPROVAL_REQUIRED_TOOLS`)
+rather than a per-tool `requiresApproval` flag, because no tool exists yet that declares itself risky.
+When 7.3 adds web fetch, the declaration moves next to the tool and this list becomes the override.
 
 ## 7.3 — Tool-enabled agents: web fetch
 
