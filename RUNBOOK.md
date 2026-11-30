@@ -92,6 +92,12 @@ Consequences worth knowing:
   memory — no admin routes, no membership management, no model discovery, no other agent's memory.
   Revocation applies on the next request; disabling an agent cuts its credentials without deleting them.
   Last-use is recorded (throttled to one write per minute) so an idle key is recognisable.
+- **Approval gates** — tool calls listed in `APPROVAL_REQUIRED_TOOLS` park until an admin decides.
+  The queue and the audit trail are the same table (`tool_calls`): one row per call with the arguments as
+  offered, who decided, and what happened. Unanswered requests are refused at `APPROVAL_TIMEOUT_MINUTES`
+  (default 60) — silence is not consent. Decisions are delivered to the durable harness before the row
+  records them; if the process dies in between, the gate reflects the delivered decision onto the row when
+  the call wakes, so the audit trail converges. A parked call survives `SIGKILL`.
 - **Rooms** — joining is open (public-channel model); *reading* requires membership, and the SSE
   stream filters by membership per subscriber. DMs are never readable by third parties.
 - **Prompt injection** — everything a participant controls (display name, room name, message body) is
@@ -159,6 +165,27 @@ way to recover a lost value (which is the point).
 ```bash
 curl -s localhost:8787/agents/$AGENT/usage -H "authorization: Bearer $ADMIN_TOKEN"
 ```
+
+**Turn on approval gates.** List the tool names and restart; nothing else changes. Calls to those
+tools park instead of running, and admins see them under Administration → Approvals (the tab badge and
+the event stream show new requests). Start with the risky tools only — every gated call pauses that
+agent until somebody answers.
+
+```bash
+APPROVAL_REQUIRED_TOOLS="fetch_url,send_email" APPROVAL_TIMEOUT_MINUTES=30 ./run.sh
+```
+
+**Answer the queue from the CLI** (the admin panel is the same thing with buttons):
+
+```bash
+curl -s "localhost:8787/approvals?state=pending" -H "authorization: Bearer $ADMIN_TOKEN"
+curl -s -X POST localhost:8787/approvals/$ID/decision -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"decision":"deny","note":"not while Karim is offline"}'
+```
+
+A decision that arrives after the call stopped waiting (deadline passed, or the process holding it was
+replaced) is still recorded, and answered with `delivered: false` plus a warning — a person did decide,
+it just changed nothing.
 
 **Rotate the admin token.** Change `ADMIN_TOKEN` and restart. Old tokens stop working immediately.
 
