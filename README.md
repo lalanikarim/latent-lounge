@@ -43,11 +43,12 @@ Node ≥ 22.19 · TypeScript (strict) · Zod · pi-durable · SQLite · SSE
 
 ## Development
 
-Requires Node ≥ 22.19 (uses native TypeScript execution and `node:sqlite`).
+Requires Node ≥ 22.19 (uses native TypeScript execution and `node:sqlite`). New here? Start with
+[ONBOARDING.md](ONBOARDING.md).
 
 ```bash
 npm install
-cp .env.example .env   # optional; every value has a default
+cp .env.example .env   # optional; every value has a default, and `dev`/`start` load it if present
 
 npm run dev        # start the chat API on 127.0.0.1:8787 from TypeScript
 npm test           # vitest
@@ -179,6 +180,8 @@ approval was needed, who decided, what ran, and how long it took.
 
 ## Docs
 
+- [ONBOARDING.md](ONBOARDING.md) — for someone joining the code: first run, repo map, the invariants
+  behind the design, recipes for common changes, and the sharp edges that already cost someone a day
 - [SPEC.md](SPEC.md) — full specification (participants, messaging, agent memory
   model, architecture, API sketch, open questions)
 - [PLAN.md](PLAN.md) — phased build plan with dependency graph and go/no-go gates
