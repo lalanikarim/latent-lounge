@@ -10,6 +10,7 @@ import { type ChatStore, NewAgentInput, AgentPatch, StoreError, type Message } f
 import { discoverModels, envCredentialResolver } from "../agent/models.ts";
 import { KNOWN_MODEL_TOOLS } from "../agent/tools.ts";
 import { type MessageBus } from "./bus.ts";
+import { createRateLimiter, clientKey, type RateLimiter } from "./rate-limit.ts";
 import {
   HttpError,
   type AuthDeps,
@@ -55,6 +56,32 @@ export const API_PATHS = [
   "/models",
 ] as const;
 
+/** Response headers for every reply: no sniffing, no framing, and no referrer leakage to third parties. */
+const SECURITY_HEADERS: Record<string, string> = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "same-origin",
+  "x-frame-options": "DENY",
+};
+
+/**
+ * The built bundle is same-origin scripts and styles only. `unsafe-inline` for styles is required
+ * because React writes inline `style` attributes; markdown may embed remote images, hence img-src.
+ */
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https:",
+  "connect-src 'self'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+export function isApiPath(path: string): boolean {
+  return API_PATHS.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+}
+
 const GuestBody = z.object({ displayName: z.string().trim().min(1).max(40) });
 const RoomBody = z.object({ name: z.string().trim().min(1).max(80) });
 const DmBody = z.object({ participantId: z.string().min(1) });
@@ -86,10 +113,40 @@ export function createApp(deps: AppDeps): Hono {
   const auth = (): AuthDeps => ({ store, tokens, adminToken: config.ADMIN_TOKEN, adminParticipantId: deps.adminParticipantId });
   const principal = (c: Context): Principal => requirePrincipal(c, auth());
 
+  // Two budgets: chat posting gets its own so a chatty participant cannot exhaust the shared one
+  // used for sign-ups and room churn (or vice versa).
+  const messageLimit = createRateLimiter({ perMinute: config.RATE_LIMIT_MESSAGES_PER_MINUTE });
+  const writeLimit = createRateLimiter({ perMinute: config.RATE_LIMIT_WRITES_PER_MINUTE });
+
+  /** Reject over budget with a standard 429; the caller's key is either a participant or an address. */
+  const enforce = (limiter: RateLimiter, key: string): void => {
+    const decision = limiter.check(key);
+    if (decision.allowed) return;
+    throw new HttpError(429, `rate limit reached; try again in ${decision.retryAfterSeconds}s`, {
+      "retry-after": String(decision.retryAfterSeconds),
+    });
+  };
+
   app.onError((error, c) => {
     const http = toHttp(error);
     if (http.status >= 500) console.error("[http]", http.message);
-    return c.json({ error: http.message }, http.status as 400);
+    const response = c.json({ error: http.message }, http.status as 400);
+    for (const [name, value] of Object.entries(http.headers)) response.headers.set(name, value);
+    return response;
+  });
+
+  // Baseline headers on every response. `finally` so error replies carry them too — a 404 leaked
+  // into a frame is still a clickjacking surface.
+  app.use("*", async (c, next) => {
+    try {
+      await next();
+    } finally {
+      for (const [name, value] of Object.entries(SECURITY_HEADERS)) c.res.headers.set(name, value);
+      if (c.res.headers.get("content-type")?.includes("text/html")) c.res.headers.set("content-security-policy", CONTENT_SECURITY_POLICY);
+      // Chat content is private and cursor-driven: never let a shared cache hold it. The SSE stream
+      // sets its own no-transform policy, so it keeps that.
+      if (isApiPath(c.req.path) && !c.req.path.startsWith("/stream")) c.res.headers.set("cache-control", "no-store");
+    }
   });
 
   // ---- health -----------------------------------------------------------------
@@ -99,15 +156,18 @@ export function createApp(deps: AppDeps): Hono {
   // ---- sessions ---------------------------------------------------------------
 
   app.post("/sessions/guest", async (c) => {
-    const body = await parseBody(c, GuestBody);
+    enforce(writeLimit, clientKey(c.req.header("x-forwarded-for"), config.TRUST_PROXY));
+    const body = await parseBody(c, GuestBody, config.MAX_BODY_BYTES);
     const participant = store.createParticipant({ kind: "guest", displayName: body.displayName });
-    const token = tokens.sign(participant.id);
-    c.header("Set-Cookie", sessionCookie(token));
-    return c.json({ participant, token }, 201);
+    const expiresAt = new Date(Date.now() + config.SESSION_TTL_DAYS * 86_400_000);
+    const token = tokens.sign(participant.id, expiresAt);
+    c.header("Set-Cookie", sessionCookie(token, { secure: config.COOKIE_SECURE === true }));
+    // The expiry is returned so a client can re-auth before its token goes stale mid-session.
+    return c.json({ participant, token, expiresAt: expiresAt.toISOString() }, 201);
   });
 
   app.delete("/sessions/current", (c) => {
-    c.header("Set-Cookie", clearedSessionCookie());
+    c.header("Set-Cookie", clearedSessionCookie({ secure: config.COOKIE_SECURE === true }));
     return c.json({ ok: true });
   });
 
@@ -152,7 +212,8 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post("/rooms", async (c) => {
     const who = principal(c);
-    const body = await parseBody(c, RoomBody);
+    enforce(writeLimit, `room:${who.participantId}`);
+    const body = await parseBody(c, RoomBody, config.MAX_BODY_BYTES);
     return c.json({ room: store.createRoom({ name: body.name, createdBy: who.participantId }) }, 201);
   });
 
@@ -169,7 +230,7 @@ export function createApp(deps: AppDeps): Hono {
     requireAdmin(c, auth());
     const roomId = c.req.param("id");
     if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
-    const body = await parseBody(c, MembershipBody);
+    const body = await parseBody(c, MembershipBody, config.MAX_BODY_BYTES);
     if (!store.getParticipant(body.participantId)) throw new HttpError(404, "no such participant");
     store.join(body.participantId, roomId);
     return c.json({ ok: true }, 201);
@@ -179,7 +240,7 @@ export function createApp(deps: AppDeps): Hono {
     requireAdmin(c, auth());
     const roomId = c.req.param("id");
     if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
-    const body = await parseBody(c, MembershipBody);
+    const body = await parseBody(c, MembershipBody, config.MAX_BODY_BYTES);
     store.leave(body.participantId, roomId);
     return c.json({ ok: true });
   });
@@ -245,7 +306,8 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post("/messages", async (c) => {
     const who = principal(c);
-    const body = await parseBody(c, MessageBody);
+    enforce(messageLimit, who.participantId);
+    const body = await parseBody(c, MessageBody, config.MAX_BODY_BYTES);
     const message = store.postMessage({
       conversationId: body.conversationId,
       authorId: who.participantId,
@@ -258,7 +320,8 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post("/dms", async (c) => {
     const who = principal(c);
-    const body = await parseBody(c, DmBody);
+    enforce(writeLimit, `dm:${who.participantId}`);
+    const body = await parseBody(c, DmBody, config.MAX_BODY_BYTES);
     if (body.participantId === who.participantId) throw new HttpError(422, "cannot DM yourself");
     const other = store.getParticipant(body.participantId);
     if (!other) throw new HttpError(404, "no such participant");
@@ -297,7 +360,7 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post("/agents", async (c) => {
     requireAdmin(c, auth());
-    const body = await parseBody(c, NewAgentInput);
+    const body = await parseBody(c, NewAgentInput, config.MAX_BODY_BYTES);
     checkToolPolicy(body.toolPolicy);
     const created = store.createAgent(body);
     return c.json(created, 201);
@@ -305,7 +368,7 @@ export function createApp(deps: AppDeps): Hono {
 
   app.patch("/agents/:id", async (c) => {
     requireAdmin(c, auth());
-    const body = await parseBody(c, AgentPatch);
+    const body = await parseBody(c, AgentPatch, config.MAX_BODY_BYTES);
     checkToolPolicy(body.toolPolicy);
     return c.json({ agent: store.updateAgent(c.req.param("id"), body) });
   });
@@ -322,6 +385,9 @@ export function createApp(deps: AppDeps): Hono {
    */
   app.get("/models", async (c) => {
     requireAdmin(c, auth());
+    // Shared bucket: discovery reaches a third-party endpoint, so it is limited per process rather
+    // than per admin token (there is usually exactly one admin).
+    enforce(writeLimit, "discovery");
     const baseUrl = c.req.query("baseUrl") ?? "";
     try {
       const parsed = new URL(baseUrl);
@@ -458,11 +524,12 @@ export function createApp(deps: AppDeps): Hono {
   return app;
 }
 
-async function parseBody<T extends z.ZodType>(c: { req: { json(): Promise<unknown> } }, schema: T): Promise<z.infer<T>> {
+async function parseBody<T extends z.ZodType>(c: Context, schema: T, maxBytes: number): Promise<z.infer<T>> {
   let raw: unknown;
   try {
-    raw = await c.req.json();
-  } catch {
+    raw = JSON.parse(await readCappedBody(c.req.raw, maxBytes));
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
     throw new HttpError(400, "request body must be valid JSON");
   }
   const parsed = schema.safeParse(raw);
@@ -476,4 +543,40 @@ function requireAdmin(c: Context, deps: AuthDeps): Principal {
   const who = requirePrincipal(c, deps);
   if (!who.isAdmin) throw new HttpError(403, "admin access required");
   return who;
+}
+
+/**
+ * Read a request body with a hard ceiling. `Content-Length` is checked first because it rejects the
+ * obvious case without reading anything; the running total catches a client that streams an oversized
+ * body without declaring its length.
+ */
+async function readCappedBody(request: Request, maxBytes: number): Promise<string> {
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > 0 && declared > maxBytes) {
+    throw new HttpError(413, `request body exceeds ${maxBytes} bytes`);
+  }
+  if (!request.body) return "";
+
+  // Typed explicitly: the DOM/undici stream types disagree about the chunk type across lib versions.
+  const reader: ReadableStreamDefaultReader<Uint8Array> = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new HttpError(413, `request body exceeds ${maxBytes} bytes`);
+    }
+    chunks.push(value);
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }

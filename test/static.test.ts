@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import type { Config } from "../src/config.ts";
+import { testConfig } from "./support/test-config.ts";
 import { createApp } from "../src/http/app.ts";
 import { MessageBus } from "../src/http/bus.ts";
 import { SessionTokens } from "../src/http/auth.ts";
@@ -13,14 +13,7 @@ import { ChatStore, migrate } from "../src/store/index.ts";
 
 const ADMIN_TOKEN = "test-admin-token-0123456789";
 
-const config = {
-  HOST: "127.0.0.1",
-  PORT: 0,
-  DATA_DIR: "./data",
-  LOG_LEVEL: "error",
-  NODE_ENV: "test",
-  ADMIN_TOKEN,
-} satisfies Config;
+const config = testConfig({ ADMIN_TOKEN });
 
 function buildApp(staticRoot: string | undefined) {
   const db = new DatabaseSync(":memory:");

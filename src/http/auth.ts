@@ -8,15 +8,26 @@ import { type ChatStore } from "../store/index.ts";
 
 export class HttpError extends Error {
   readonly status: number;
+  /** Extra response headers the caller needs (e.g. `retry-after` on a rate limit). */
+  readonly headers: Record<string, string>;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, headers: Record<string, string> = {}) {
     super(message);
     this.status = status;
+    this.headers = headers;
     this.name = "HttpError";
   }
 }
 
 /** Who is making a request: an identified participant (guest or human) or the admin token. */
+/** Constant-time comparison for shared secrets; length differences still leak only length. */
+function secretsEqual(given: string, expected: string): boolean {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
 export type Principal = {
   readonly participantId: string;
   readonly isAdmin: boolean;
@@ -26,6 +37,11 @@ export type Principal = {
 const COOKIE_NAME = "mc_session";
 
 /** Signs and verifies `participant.signature` tokens. */
+/**
+ * Stateless session tokens: `subject.expiry.signature`, HMAC-SHA256. Expiry is inside the signed
+ * payload, so a leaked guest token stops working on its own instead of being a permanent key; a
+ * guest signing in again costs one click.
+ */
 export class SessionTokens {
   readonly #secret: Buffer;
 
@@ -37,19 +53,29 @@ export class SessionTokens {
     return randomBytes(32).toString("hex");
   }
 
-  sign(participantId: string): string {
+  /** Sign a token valid until `expiresAt` (default: 30 days from now). */
+  sign(participantId: string, expiresAt: Date = new Date(Date.now() + 30 * 86_400_000)): string {
     const body = Buffer.from(participantId, "utf8").toString("base64url");
-    return `${body}.${createHmac("sha256", this.#secret).update(body).digest("base64url")}`;
+    const expiry = Math.floor(expiresAt.getTime() / 1000).toString(36);
+    return `${body}.${expiry}.${this.#mac(`${body}.${expiry}`)}`;
   }
 
-  verify(token: string): string | null {
-    const [body, signature] = token.split(".");
-    if (!body || !signature) return null;
-    const expected = createHmac("sha256", this.#secret).update(body).digest("base64url");
+  /** The participant id a valid, unexpired token was signed for; null otherwise. */
+  verify(token: string, now: Date = new Date()): string | null {
+    const [body, expiry, signature] = token.split(".");
+    if (!body || !expiry || !signature) return null;
+
     const given = Buffer.from(signature);
-    const want = Buffer.from(expected);
+    const want = Buffer.from(this.#mac(`${body}.${expiry}`));
     if (given.length !== want.length || !timingSafeEqual(given, want)) return null;
+
+    const expiresAt = Number.parseInt(expiry, 36);
+    if (!Number.isFinite(expiresAt) || expiresAt * 1000 <= now.getTime()) return null;
     return Buffer.from(body, "base64url").toString("utf8");
+  }
+
+  #mac(payload: string): string {
+    return createHmac("sha256", this.#secret).update(payload).digest("base64url");
   }
 }
 
@@ -89,7 +115,7 @@ export function requirePrincipal(c: Context, deps: AuthDeps): Principal {
   const header = c.req.header("authorization");
   const bearer = header?.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : undefined;
 
-  if (deps.adminToken && bearer === deps.adminToken) {
+  if (deps.adminToken && bearer !== undefined && secretsEqual(bearer, deps.adminToken)) {
     if (!deps.adminParticipantId) throw new HttpError(500, "admin participant is not bootstrapped");
     return { participantId: deps.adminParticipantId, isAdmin: true, via: "admin-token" };
   }
@@ -111,11 +137,14 @@ export function hasCredentials(c: Context, deps: AuthDeps): boolean {
   return extractToken(c) !== null || (deps.adminToken !== undefined && c.req.header("authorization") !== undefined);
 }
 
-/** Cookie value attributes for a guest session. */
-export function sessionCookie(token: string): string {
-  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax`;
+/**
+ * Cookie value attributes for a guest session. `secure` must be on whenever the site is served over
+ * TLS, or the session token would travel in cleartext on the first redirect.
+ */
+export function sessionCookie(token: string, { secure = false }: { secure?: boolean } = {}): string {
+  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
 }
 
-export function clearedSessionCookie(): string {
-  return `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+export function clearedSessionCookie({ secure = false }: { secure?: boolean } = {}): string {
+  return `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}; Max-Age=0`;
 }

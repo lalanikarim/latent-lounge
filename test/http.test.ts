@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
-import type { Config } from "../src/config.ts";
+import { testConfig } from "./support/test-config.ts";
 import { createApp } from "../src/http/app.ts";
 import { MessageBus } from "../src/http/bus.ts";
 import { SessionTokens } from "../src/http/auth.ts";
@@ -24,14 +24,7 @@ beforeEach(() => {
   const db = new DatabaseSync(":memory:");
   migrate(db);
   const store = new ChatStore(db);
-  const config = {
-    HOST: "127.0.0.1",
-    PORT: 0,
-    DATA_DIR: "./data",
-    LOG_LEVEL: "error",
-    NODE_ENV: "test",
-    ADMIN_TOKEN,
-  } satisfies Config;
+  const config = testConfig({ ADMIN_TOKEN });
   const adminParticipantId = store.createParticipant({ kind: "human", displayName: "admin", isAdmin: true }).id;
   const bus = new MessageBus();
   const app = createApp({ store, bus, tokens: new SessionTokens("test-session-secret-0123456789"), config, adminParticipantId });
