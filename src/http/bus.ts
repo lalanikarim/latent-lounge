@@ -30,9 +30,36 @@ export type ConversationEvent =
    */
   | { readonly type: "room_created"; readonly conversationId: string; readonly name: string };
 
-export type BusListener = (message: Message) => void;
+/**
+ * Shared read-through cache for the duration of a single publish.
+ *
+ * Fan-out is synchronous, so every subscriber to one message can share a single answer for questions
+ * whose reply is the same for all of them — "who is in this room?" above all. Without this, each SSE
+ * connection asked the store per message: at 200 connections that was 201 queries per published message
+ * and roughly a third of the server's CPU (SPIKE-HA.md §1). The scope lives only for one publish, so it
+ * never needs invalidating — membership changes are simply visible to the next message.
+ */
+export interface DeliveryContext {
+  memo<T>(key: string, compute: () => T): T;
+}
+
+/** A fresh scope for one publish. Not exported for reuse outside the bus except for catch-up reads. */
+export function createDeliveryScope(): DeliveryContext {
+  const values = new Map<string, unknown>();
+  return {
+    memo<T>(key: string, compute: () => T): T {
+      if (values.has(key)) return values.get(key) as T;
+      const value = compute();
+      values.set(key, value);
+      return value;
+    },
+  };
+}
+
+/** Listeners may ignore `delivery`; it exists so fan-out can share work between them. */
+export type BusListener = (message: Message, delivery: DeliveryContext) => void;
 export type NoticeListener = (notice: Notice) => void;
-export type ConversationEventListener = (event: ConversationEvent) => void;
+export type ConversationEventListener = (event: ConversationEvent, delivery: DeliveryContext) => void;
 
 export class MessageBus {
   #listeners = new Set<BusListener>();
@@ -40,10 +67,12 @@ export class MessageBus {
   #conversationListeners = new Set<ConversationEventListener>();
 
   publish(message: Message): void {
+    // One shared scope for the whole fan-out; see DeliveryContext.
+    const delivery = createDeliveryScope();
     for (const listener of this.#listeners) {
       // A slow or broken subscriber must not break message posting, and must not block others.
       try {
-        listener(message);
+        listener(message, delivery);
       } catch {
         this.#listeners.delete(listener);
       }
@@ -61,9 +90,10 @@ export class MessageBus {
   }
 
   publishConversationEvent(event: ConversationEvent): void {
+    const delivery = createDeliveryScope();
     for (const listener of this.#conversationListeners) {
       try {
-        listener(event);
+        listener(event, delivery);
       } catch {
         this.#conversationListeners.delete(listener);
       }
