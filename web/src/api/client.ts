@@ -21,6 +21,8 @@ export type NewAgentInput = {
   apiKeyRef?: string | null;
   temperature?: number | null;
   maxOutputTokens?: number | null;
+  /** Names of model-facing tools this agent may use ("remember" today). */
+  toolPolicy?: string[];
 };
 
 export type DiscoveredModel = { id: string; loaded: boolean };
@@ -85,7 +87,8 @@ export function createApiClient(options: ClientOptions = {}) {
       request<{ participant: Participant; agent: unknown }>("/agents", { method: "POST", body: JSON.stringify(input), admin: true }),
     updateAgent: (id: string, patch: Partial<AgentConfig>) => request<{ agent: unknown }>(`/agents/${id}`, { method: "PATCH", body: JSON.stringify(patch), admin: true }),
     deleteAgent: (id: string) => request<{ ok: boolean }>(`/agents/${id}`, { method: "DELETE", admin: true }),
-    memory: (agentId: string) => request<MemoryView>(`/agents/${agentId}/memory`, { admin: true }),
+    memory: (agentId: string, options: { all?: boolean } = {}) =>
+      request<MemoryView>(`/agents/${agentId}/memory${options.all ? "?all=1" : ""}`, { admin: true }),
     discoverModels: async (baseUrl: string, apiKeyRef?: string | null) => {
       const query = new URLSearchParams({ baseUrl });
       if (apiKeyRef) query.set("apiKeyRef", apiKeyRef);

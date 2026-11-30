@@ -62,8 +62,22 @@ export type ScratchpadNotes = {
   entries: { at: string; author: string; kind: ParticipantKind; body: string; reply: string | null }[];
 };
 
+/** One note the agent wrote through its `remember` tool. */
+export type AgentNote = {
+  id: number;
+  agentId: string;
+  note: string;
+  roomId: string | null;
+  roomName: string;
+  triggerMessage: number | null;
+  createdAt: string;
+  distilledAt: string | null;
+};
+
 export type MemoryView = {
   memory: { agentId: string; content: string; updatedAt: string } | null;
+  /** Notes not yet folded into long-term memory (pass `all` to include distilled ones). */
+  notes: AgentNote[];
   scratchpads: {
     agentId: string;
     conversationId: string;
