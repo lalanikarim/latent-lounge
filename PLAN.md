@@ -269,10 +269,14 @@ because estimating them would put fabricated numbers in an operator's dashboard.
 
 ## Phase 7 — Stretch (post-MVP)
 
-- Agents authenticate as users via API tokens (no human login).
-- Tool-enabled agents (web fetch, sandboxed code) via per-agent tool permissions.
-- Approval gates for external side effects (beforeTool + durable decision).
-- Postgres backend, HA, moderator role, attachments.
+Broken out with design sketches, exit criteria and ordering rationale in
+[PLAN-PHASE-7.md](PLAN-PHASE-7.md):
+
+- **7.1** Agents authenticate as users via API tokens (no human login) — in progress.
+- **7.2** Approval gates for external side effects + tool audit trail — deliberately *before* tools.
+- **7.3** Tool-enabled agents: web fetch under the gate (per-agent domain policy, SSRF guards).
+- **7.4** Moderator role + attachments.
+- **7.5** Postgres / HA spike — research and written go/no-go, not a migration.
 
 ## Cross-cutting rules
 
