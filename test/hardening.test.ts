@@ -228,3 +228,142 @@ describe("operational visibility", () => {
     expect(res.headers.get("x-request-id")).toMatch(/^[0-9a-f]{10}$/);
   });
 });
+
+describe("query parameter validation", () => {
+  // These used to be 500s: a raw Zod dump from `PAGE_LIMIT.parse`, and SQLite's "datatype mismatch" when
+  // an unparseable limit reached the driver. A client mistake is not a server failure, and neither leak
+  // is acceptable. SQLite also treats a negative LIMIT as *no limit*, so "-5" was a way to ask for a
+  // whole table through a paginated endpoint.
+  it("rejects unusable page sizes with 422 instead of a server error", async () => {
+    const { app } = makeApp();
+    const token = await signIn(app);
+    const room = await roomFor(app, token);
+
+    for (const query of ["limit=abc", "limit=0", "limit=-1", "limit=-5", "limit=2000", "limit=1.5"]) {
+      const res = await app.request(`/conversations/${room}/messages?${query}`, { headers: bearer(token) });
+      expect(res.status, query).toBe(422);
+      const body = await res.text();
+      expect(body, query).toContain("limit");
+      // No Zod issue dump, no driver message.
+      expect(body, query).not.toMatch(/origin|invalid_type|datatype mismatch|too_big/);
+    }
+
+    // Usable values still work, including the boundary.
+    expect((await app.request(`/conversations/${room}/messages?limit=500`, { headers: bearer(token) })).status).toBe(200);
+  });
+
+  it("rejects a junk cursor rather than silently reading from somewhere else", async () => {
+    const { app } = makeApp();
+    const token = await signIn(app);
+    const room = await roomFor(app, token);
+    const res = await app.request(`/conversations/${room}/messages?after=not-a-number`, { headers: bearer(token) });
+    expect(res.status).toBe(422);
+    expect(await res.text()).toContain("after");
+  });
+
+  it("rejects a junk approvals limit as a client error, not a database error", async () => {
+    const { app } = makeApp();
+    for (const query of ["limit=abc", "limit=-5"]) {
+      const res = await app.request(`/approvals?${query}`, { headers: bearer(ADMIN_TOKEN) });
+      expect(res.status, query).toBe(422);
+      expect(await res.text()).not.toContain("datatype mismatch");
+    }
+  });
+
+  it("keeps the store honest about limits even when called directly", async () => {
+    // Defence in depth: an internal caller must not be able to ask for "everything" with a negative limit.
+    const { app, store } = makeApp();
+    const token = await signIn(app);
+    const room = await roomFor(app, token);
+    const author = store.createParticipant({ kind: "human", displayName: "bulk" });
+    store.join(author.id, room);
+    // More rows than any page size, otherwise "capped at 100" and "no limit at all" look identical.
+    for (let i = 0; i < 520; i += 1) {
+      store.postMessage({ conversationId: room, authorId: author.id, body: `m${i}` });
+    }
+    expect(store.listMessages(room, { limit: -1 })).toHaveLength(100); // negative means "no limit" in SQLite; here it means the default page
+    expect(store.listMessages(room, { limit: 5 })).toHaveLength(5);
+    expect(store.listMessages(room, { limit: 1_000_000 })).toHaveLength(500);
+    expect(store.listMessagesSince(-1, -5)).toHaveLength(200);
+    expect(store.listToolCalls({ limit: -5 })).toEqual([]);
+  });
+});
+
+describe("stream backpressure", () => {
+  /** A server whose streams give up on a stalled reader after a handful of unread events. */
+  function makeStreamingApp(maxQueuedStreamEvents: number): { app: Hono; store: ChatStore } {
+    const db = new DatabaseSync(":memory:");
+    migrate(db);
+    const store = new ChatStore(db);
+    const adminParticipantId = store.createParticipant({ kind: "human", displayName: "admin", isAdmin: true }).id;
+    const app = createApp({
+      store,
+      bus: new MessageBus(),
+      tokens: new SessionTokens("test-session-secret-0123456789"),
+      config: testConfig({ ADMIN_TOKEN, RATE_LIMIT_MESSAGES_PER_MINUTE: "10000" }),
+      adminParticipantId,
+      heartbeatMs: 60_000,
+      maxQueuedStreamEvents,
+    });
+    return { app, store };
+  }
+
+  it("drops a subscriber that stops reading instead of buffering every later event", async () => {
+    const { app } = makeStreamingApp(8);
+    const token = await signIn(app, "Slow");
+    const room = await roomFor(app, token);
+
+    const res = await app.request("/stream", { headers: bearer(token) });
+    const reader = res.body!.getReader();
+    // Take the greeting only. From here on nothing is read, so every published event queues unread.
+    await reader.read();
+
+    for (let i = 0; i < 60; i += 1) {
+      await app.request("/messages", {
+        method: "POST",
+        headers: { ...json, ...bearer(token) },
+        body: JSON.stringify({ conversationId: room, body: `flood ${i}` }),
+      });
+    }
+
+    // Draining has to terminate: the server must close the stream rather than hold all 60 events.
+    const decoder = new TextDecoder();
+    let text = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    const delivered = text.split("event: message").length - 1;
+    expect(delivered).toBeGreaterThan(0);
+    expect(delivered).toBeLessThan(60);
+  });
+
+  it("costs a dropped subscriber latency, not messages", async () => {
+    const { app } = makeStreamingApp(8);
+    const token = await signIn(app, "Slow");
+    const room = await roomFor(app, token);
+
+    const res = await app.request("/stream", { headers: bearer(token) });
+    const reader = res.body!.getReader();
+    await reader.read();
+    for (let i = 0; i < 60; i += 1) {
+      await app.request("/messages", {
+        method: "POST",
+        headers: { ...json, ...bearer(token) },
+        body: JSON.stringify({ conversationId: room, body: `flood ${i}` }),
+      });
+    }
+    for (;;) {
+      const { done } = await reader.read();
+      if (done) break;
+    }
+
+    // Dropping the connection discarded nothing on the server: the full log is still there to replay
+    // from, which is what a reconnecting client does with its last id. Lossless reconnect over SSE is
+    // covered in http.test.ts.
+    const history = await app.request(`/conversations/${room}/messages?limit=500`, { headers: bearer(token) });
+    const body = (await history.json()) as { messages: unknown[] };
+    expect(body.messages).toHaveLength(60);
+  });
+});

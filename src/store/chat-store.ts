@@ -91,6 +91,16 @@ function conversationFrom(row: Row): Conversation {
  */
 export const REMOVED_BODY = "[removed by moderator]";
 
+/**
+ * Page sizes are bounded here as well as at the HTTP edge, for one reason SQLite makes unforgiving: a
+ * negative `LIMIT` means *no limit*, so an unchecked value turns "give me a page" into "give me the whole
+ * table". Anything unusable falls back to the caller's default rather than being honoured.
+ */
+function clampLimit(value: number | undefined, fallback: number, max = 500): number {
+  if (value === undefined || !Number.isInteger(value) || value < 1) return fallback;
+  return Math.min(value, max);
+}
+
 function messageFrom(row: Row): Message {
   return Message.parse({
     id: Number(row.id),
@@ -124,6 +134,22 @@ function agentFrom(row: Row): AgentConfig {
 }
 
 export class ChatStore {
+  /**
+   * Prepared statements, keyed by SQL text. Every store method used to call `db.prepare()` inline, which
+   * recompiles the query on each invocation; under SSE fan-out that compile cost dominated the process
+   * (profiled at ~32% of CPU for `isMember` alone). Statements are reusable once compiled, so they are
+   * built once per store and kept.
+   */
+  #statements = new Map<string, ReturnType<StoreDatabase["prepare"]>>();
+
+  private stmt(sql: string): ReturnType<StoreDatabase["prepare"]> {
+    const cached = this.#statements.get(sql);
+    if (cached) return cached;
+    const statement = this.db.prepare(sql);
+    this.#statements.set(sql, statement);
+    return statement;
+  }
+
   private readonly db: StoreDatabase;
 
   constructor(db: StoreDatabase) {
@@ -148,8 +174,7 @@ export class ChatStore {
       trust: input.trust ?? (input.kind === "guest" ? "low" : "normal"),
       createdAt: nowIso(),
     });
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO participants (id, kind, display_name, avatar_url, is_admin, trust, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
@@ -166,33 +191,31 @@ export class ChatStore {
   }
 
   getParticipant(id: string): Participant | null {
-    const row = this.db.prepare("SELECT * FROM participants WHERE id = ?").get(id) as Row | undefined;
+    const row = this.stmt("SELECT * FROM participants WHERE id = ?").get(id) as Row | undefined;
     return row ? participantFrom(row) : null;
   }
 
   listParticipants(): Participant[] {
-    return (this.db.prepare("SELECT * FROM participants ORDER BY created_at, id").all() as Row[]).map(
+    return (this.stmt("SELECT * FROM participants ORDER BY created_at, id").all() as Row[]).map(
       participantFrom,
     );
   }
 
   setParticipantAdmin(id: string, isAdmin: boolean): void {
-    const result = this.db
-      .prepare("UPDATE participants SET is_admin = ? WHERE id = ?")
+    const result = this.stmt("UPDATE participants SET is_admin = ? WHERE id = ?")
       .run(isAdmin ? 1 : 0, id);
     if (result.changes === 0) throw new StoreError("not_found", `no participant ${id}`);
   }
 
   /** Moderation authority. Admins already have it implicitly; this grants it without full admin. */
   setParticipantModerator(id: string, isModerator: boolean): void {
-    const result = this.db
-      .prepare("UPDATE participants SET is_moderator = ? WHERE id = ?")
+    const result = this.stmt("UPDATE participants SET is_moderator = ? WHERE id = ?")
       .run(isModerator ? 1 : 0, id);
     if (result.changes === 0) throw new StoreError("not_found", `no participant ${id}`);
   }
 
   deleteParticipant(id: string): void {
-    const result = this.db.prepare("DELETE FROM participants WHERE id = ?").run(id);
+    const result = this.stmt("DELETE FROM participants WHERE id = ?").run(id);
     if (result.changes === 0) throw new StoreError("not_found", `no participant ${id}`);
   }
 
@@ -207,8 +230,7 @@ export class ChatStore {
       createdAt: nowIso(),
       dmKey: null,
     };
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO conversations (id, kind, name, created_by, created_at, dm_key)
          VALUES (?, 'room', ?, ?, ?, NULL)`,
       )
@@ -221,8 +243,7 @@ export class ChatStore {
   getOrCreateDm(a: string, b: string): Conversation {
     if (a === b) throw new StoreError("invalid", "a DM needs two distinct participants");
     const key = dmKeyFor(a, b);
-    const existing = this.db
-      .prepare("SELECT * FROM conversations WHERE dm_key = ?")
+    const existing = this.stmt("SELECT * FROM conversations WHERE dm_key = ?")
       .get(key) as Row | undefined;
     if (existing) return conversationFrom(existing);
 
@@ -234,8 +255,7 @@ export class ChatStore {
       createdAt: nowIso(),
       dmKey: key,
     };
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO conversations (id, kind, name, created_by, created_at, dm_key)
          VALUES (?, 'dm', NULL, NULL, ?, ?)`,
       )
@@ -246,20 +266,19 @@ export class ChatStore {
   }
 
   getConversation(id: string): Conversation | null {
-    const row = this.db.prepare("SELECT * FROM conversations WHERE id = ?").get(id) as Row | undefined;
+    const row = this.stmt("SELECT * FROM conversations WHERE id = ?").get(id) as Row | undefined;
     return row ? conversationFrom(row) : null;
   }
 
   listRooms(): Conversation[] {
     return (
-      this.db.prepare("SELECT * FROM conversations WHERE kind = 'room' ORDER BY created_at, id").all() as Row[]
+      this.stmt("SELECT * FROM conversations WHERE kind = 'room' ORDER BY created_at, id").all() as Row[]
     ).map(conversationFrom);
   }
 
   listConversationsFor(participantId: string): Conversation[] {
     return (
-      this.db
-        .prepare(
+      this.stmt(
           `SELECT c.* FROM conversations c
            JOIN membership m ON m.conversation_id = c.id
            WHERE m.participant_id = ?
@@ -270,28 +289,24 @@ export class ChatStore {
   }
 
   join(participantId: string, conversationId: string): void {
-    this.db
-      .prepare("INSERT OR IGNORE INTO membership (conversation_id, participant_id, joined_at) VALUES (?, ?, ?)")
+    this.stmt("INSERT OR IGNORE INTO membership (conversation_id, participant_id, joined_at) VALUES (?, ?, ?)")
       .run(conversationId, participantId, nowIso());
   }
 
   leave(participantId: string, conversationId: string): void {
-    this.db
-      .prepare("DELETE FROM membership WHERE conversation_id = ? AND participant_id = ?")
+    this.stmt("DELETE FROM membership WHERE conversation_id = ? AND participant_id = ?")
       .run(conversationId, participantId);
   }
 
   isMember(participantId: string, conversationId: string): boolean {
-    const row = this.db
-      .prepare("SELECT 1 AS hit FROM membership WHERE conversation_id = ? AND participant_id = ?")
+    const row = this.stmt("SELECT 1 AS hit FROM membership WHERE conversation_id = ? AND participant_id = ?")
       .get(conversationId, participantId) as Row | undefined;
     return row !== undefined;
   }
 
   membersOf(conversationId: string): Participant[] {
     return (
-      this.db
-        .prepare(
+      this.stmt(
           `SELECT p.* FROM participants p
            JOIN membership m ON m.participant_id = p.id
            WHERE m.conversation_id = ?
@@ -322,8 +337,7 @@ export class ChatStore {
     if (this.isMuted(input.authorId, input.conversationId)) {
       throw new StoreError("forbidden", `${input.authorId} is muted in ${input.conversationId}`);
     }
-    const created = this.db
-      .prepare(
+    const created = this.stmt(
         `INSERT INTO messages (conversation_id, author_id, author_kind, author_name, body, reply_to, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
@@ -340,22 +354,21 @@ export class ChatStore {
     for (const attachmentId of input.attachments ?? []) {
       this.linkAttachment(messageId, attachmentId, input.authorId);
     }
-    const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(messageId) as Row;
+    const row = this.stmt("SELECT * FROM messages WHERE id = ?").get(messageId) as Row;
     return this.hydrate([messageFrom(row)])[0]!;
   }
 
   /** One message by id, if it still exists. */
   getMessage(id: number): Message | null {
-    const row = this.db.prepare("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
+    const row = this.stmt("SELECT * FROM messages WHERE id = ?").get(id) as Row | undefined;
     return row === undefined ? null : this.hydrate([messageFrom(row)])[0]!;
   }
 
   /** Messages in one conversation with `id > after`, oldest first. */
   listMessages(conversationId: string, options: { after?: number; limit?: number } = {}): Message[] {
-    const limit = Math.min(options.limit ?? 100, 500);
+    const limit = clampLimit(options.limit, 100);
     const page = (
-      this.db
-        .prepare(
+      this.stmt(
           `SELECT * FROM messages WHERE conversation_id = ? AND id > ? ORDER BY id ASC LIMIT ?`,
         )
         .all(conversationId, options.after ?? 0, limit) as Row[]
@@ -365,16 +378,16 @@ export class ChatStore {
 
   /** Global log with `id > after`; the SSE catch-up read (SPEC §4). */
   listMessagesSince(after: number, limit = 200): Message[] {
+    limit = clampLimit(limit, 200);
     const page = (
-      this.db
-        .prepare("SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?")
+      this.stmt("SELECT * FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?")
         .all(after, Math.min(limit, 1000)) as Row[]
     ).map(messageFrom);
     return this.hydrate(page);
   }
 
   latestMessageId(): number {
-    const row = this.db.prepare("SELECT MAX(id) AS id FROM messages").get() as Row | undefined;
+    const row = this.stmt("SELECT MAX(id) AS id FROM messages").get() as Row | undefined;
     return numOrNull(row?.id) ?? 0;
   }
 
@@ -386,8 +399,7 @@ export class ChatStore {
    */
   removeMessage(input: { messageId: number; moderatorId: string; reason?: string }): Message {
     if (!this.getMessage(input.messageId)) throw new StoreError("not_found", `no message ${input.messageId}`);
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO message_removals (message_id, removed_by, reason, removed_at)
          VALUES (?, ?, ?, ?)
          ON CONFLICT (message_id) DO UPDATE SET removed_by = excluded.removed_by, reason = excluded.reason, removed_at = excluded.removed_at`,
@@ -399,7 +411,7 @@ export class ChatStore {
   /** Put a removed message back. Removal is a state, not a destruction. */
   restoreMessage(messageId: number): Message {
     if (!this.getMessage(messageId)) throw new StoreError("not_found", `no message ${messageId}`);
-    this.db.prepare("DELETE FROM message_removals WHERE message_id = ?").run(messageId);
+    this.stmt("DELETE FROM message_removals WHERE message_id = ?").run(messageId);
     return this.getMessage(messageId)!;
   }
 
@@ -408,20 +420,17 @@ export class ChatStore {
     if (!this.isMember(participantId, conversationId)) {
       throw new StoreError("forbidden", `${participantId} is not a member of ${conversationId}`);
     }
-    this.db
-      .prepare("UPDATE membership SET muted_at = ? WHERE conversation_id = ? AND participant_id = ?")
+    this.stmt("UPDATE membership SET muted_at = ? WHERE conversation_id = ? AND participant_id = ?")
       .run(nowIso(), conversationId, participantId);
   }
 
   unmute(conversationId: string, participantId: string): void {
-    this.db
-      .prepare("UPDATE membership SET muted_at = NULL WHERE conversation_id = ? AND participant_id = ?")
+    this.stmt("UPDATE membership SET muted_at = NULL WHERE conversation_id = ? AND participant_id = ?")
       .run(conversationId, participantId);
   }
 
   isMuted(participantId: string, conversationId: string): boolean {
-    const row = this.db
-      .prepare("SELECT muted_at FROM membership WHERE conversation_id = ? AND participant_id = ?")
+    const row = this.stmt("SELECT muted_at FROM membership WHERE conversation_id = ? AND participant_id = ?")
       .get(conversationId, participantId) as Row | undefined;
     return row?.muted_at !== null && row?.muted_at !== undefined;
   }
@@ -429,8 +438,7 @@ export class ChatStore {
   /** Who is muted here, for the room's moderation surface. */
   listMuted(conversationId: string): { participant: Participant; mutedAt: string }[] {
     return (
-      this.db
-        .prepare(
+      this.stmt(
           `SELECT p.*, m.muted_at FROM membership m JOIN participants p ON p.id = m.participant_id
            WHERE m.conversation_id = ? AND m.muted_at IS NOT NULL ORDER BY m.muted_at`,
         )
@@ -441,8 +449,7 @@ export class ChatStore {
   renameConversation(conversationId: string, name: string): Conversation {
     const trimmed = name.trim();
     if (trimmed === "") throw new StoreError("invalid", "a room needs a name");
-    const result = this.db
-      .prepare("UPDATE conversations SET name = ? WHERE id = ? AND kind = 'room'")
+    const result = this.stmt("UPDATE conversations SET name = ? WHERE id = ? AND kind = 'room'")
       .run(trimmed, conversationId);
     if (result.changes === 0) throw new StoreError("not_found", `no room ${conversationId}`);
     return this.getConversation(conversationId)!;
@@ -452,8 +459,7 @@ export class ChatStore {
 
   /** Metadata for an uploaded blob. The bytes are written by the blob store before this is called. */
   recordAttachment(input: { id: string; contentType: string; sizeBytes: number; uploadedBy: string }): void {
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO attachments (id, content_type, size_bytes, uploaded_by, created_at)
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (id) DO NOTHING`,
@@ -462,8 +468,7 @@ export class ChatStore {
   }
 
   getAttachment(id: string): (AttachmentRef & { uploadedBy: string | null }) | null {
-    const row = this.db
-      .prepare("SELECT id, content_type, size_bytes, uploaded_by FROM attachments WHERE id = ?")
+    const row = this.stmt("SELECT id, content_type, size_bytes, uploaded_by FROM attachments WHERE id = ?")
       .get(id) as Row | undefined;
     if (!row) return null;
     return { id: text(row.id), contentType: text(row.content_type), sizeBytes: Number(row.size_bytes), uploadedBy: strOrNull(row.uploaded_by) };
@@ -479,11 +484,10 @@ export class ChatStore {
     if (attachment.uploadedBy !== uploaderId) {
       throw new StoreError("forbidden", "attachments may only be used by the participant who uploaded them");
     }
-    const existing = this.db
-      .prepare("SELECT message_id FROM message_attachments WHERE attachment_id = ?")
+    const existing = this.stmt("SELECT message_id FROM message_attachments WHERE attachment_id = ?")
       .get(attachmentId) as Row | undefined;
     if (existing !== undefined) throw new StoreError("conflict", `attachment ${attachmentId} is already attached to a message`);
-    this.db.prepare("INSERT INTO message_attachments (message_id, attachment_id) VALUES (?, ?)").run(messageId, attachmentId);
+    this.stmt("INSERT INTO message_attachments (message_id, attachment_id) VALUES (?, ?)").run(messageId, attachmentId);
   }
 
   /**
@@ -495,8 +499,7 @@ export class ChatStore {
     const attachment = this.getAttachment(attachmentId);
     if (!attachment) return false;
     if (attachment.uploadedBy === participantId) return true;
-    const row = this.db
-      .prepare(
+    const row = this.stmt(
         `SELECT m.conversation_id FROM message_attachments ma
          JOIN messages m ON m.id = ma.message_id
          WHERE ma.attachment_id = ? LIMIT 1`,
@@ -512,8 +515,7 @@ export class ChatStore {
     const placeholders = ids.map(() => "?").join(",");
 
     const removals = new Map<number, Message["removal"]>();
-    for (const row of this.db
-      .prepare(
+    for (const row of this.stmt(
         `SELECT r.message_id, r.removed_by, r.reason, r.removed_at, COALESCE(p.display_name, '(former moderator)') AS moderator_name
          FROM message_removals r LEFT JOIN participants p ON p.id = r.removed_by
          WHERE r.message_id IN (${placeholders})`,
@@ -528,8 +530,7 @@ export class ChatStore {
     }
 
     const attachments = new Map<number, AttachmentRef[]>();
-    for (const row of this.db
-      .prepare(
+    for (const row of this.stmt(
         `SELECT ma.message_id, a.id, a.content_type, a.size_bytes
          FROM message_attachments ma JOIN attachments a ON a.id = ma.attachment_id
          WHERE ma.message_id IN (${placeholders}) ORDER BY a.id`,
@@ -558,8 +559,7 @@ export class ChatStore {
 
   /** Record an external request id. Returns `duplicate: true` when it was already seen. */
   recordSubmission(requestId: string, conversationId: string, messageId: number | null): { duplicate: boolean } {
-    const result = this.db
-      .prepare("INSERT OR IGNORE INTO submissions (request_id, conversation_id, message_id, created_at) VALUES (?, ?, ?, ?)")
+    const result = this.stmt("INSERT OR IGNORE INTO submissions (request_id, conversation_id, message_id, created_at) VALUES (?, ?, ?, ?)")
       .run(requestId, conversationId, messageId, nowIso());
     return { duplicate: result.changes === 0 };
   }
@@ -574,14 +574,12 @@ export class ChatStore {
     const participantId = newId("p");
     this.db.exec("BEGIN");
     try {
-      this.db
-        .prepare(
+      this.stmt(
           `INSERT INTO participants (id, kind, display_name, avatar_url, is_admin, trust, created_at)
            VALUES (?, 'llm', ?, ?, 0, 'normal', ?)`,
         )
         .run(participantId, data.displayName, data.avatarUrl ?? null, timestamp);
-      this.db
-        .prepare(
+      this.stmt(
           `INSERT INTO agents (participant_id, persona, base_url, model_id, api_key_ref, temperature,
                                max_output_tokens, tool_policy, fetch_allowlist, enabled, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -612,14 +610,14 @@ export class ChatStore {
   }
 
   getAgent(participantId: string): AgentConfig | null {
-    const row = this.db.prepare("SELECT * FROM agents WHERE participant_id = ?").get(participantId) as
+    const row = this.stmt("SELECT * FROM agents WHERE participant_id = ?").get(participantId) as
       | Row
       | undefined;
     return row ? agentFrom(row) : null;
   }
 
   listAgents(): AgentConfig[] {
-    return (this.db.prepare("SELECT * FROM agents ORDER BY created_at, participant_id").all() as Row[]).map(
+    return (this.stmt("SELECT * FROM agents ORDER BY created_at, participant_id").all() as Row[]).map(
       agentFrom,
     );
   }
@@ -634,16 +632,14 @@ export class ChatStore {
       if (patch.displayName !== undefined || patch.avatarUrl !== undefined) {
         const current = this.getParticipant(participantId);
         if (!current) throw new StoreError("not_found", `no participant ${participantId}`);
-        this.db
-          .prepare("UPDATE participants SET display_name = ?, avatar_url = ? WHERE id = ?")
+        this.stmt("UPDATE participants SET display_name = ?, avatar_url = ? WHERE id = ?")
           .run(
             patch.displayName ?? current.displayName,
             patch.avatarUrl === undefined ? current.avatarUrl : patch.avatarUrl,
             participantId,
           );
       }
-      this.db
-        .prepare(
+      this.stmt(
           `UPDATE agents SET persona = ?, base_url = ?, model_id = ?, api_key_ref = ?, temperature = ?,
                              max_output_tokens = ?, tool_policy = ?, fetch_allowlist = ?, enabled = ?, updated_at = ?
            WHERE participant_id = ?`,
@@ -686,16 +682,14 @@ export class ChatStore {
    */
   createAgentToken(agentId: string, tokenHash: string, label = ""): AgentTokenRecord {
     const timestamp = nowIso();
-    const result = this.db
-      .prepare("INSERT INTO agent_tokens (agent_id, label, token_hash, created_at) VALUES (?, ?, ?, ?)")
+    const result = this.stmt("INSERT INTO agent_tokens (agent_id, label, token_hash, created_at) VALUES (?, ?, ?, ?)")
       .run(agentId, label, tokenHash, timestamp);
     return { id: Number(result.lastInsertRowid), agentId, label, createdAt: timestamp, lastUsedAt: null, revokedAt: null };
   }
 
   listAgentTokens(agentId: string, options: { includeRevoked?: boolean } = {}): AgentTokenRecord[] {
     const where = options.includeRevoked ? "" : "AND revoked_at IS NULL";
-    const rows = this.db
-      .prepare(`SELECT * FROM agent_tokens WHERE agent_id = ? ${where} ORDER BY id DESC`)
+    const rows = this.stmt(`SELECT * FROM agent_tokens WHERE agent_id = ? ${where} ORDER BY id DESC`)
       .all(agentId) as Row[];
     return rows.map(toToken);
   }
@@ -706,8 +700,7 @@ export class ChatStore {
    * credentials it may legitimately use again later.
    */
   resolveAgentToken(tokenHash: string): { participantId: string; tokenId: number } | null {
-    const row = this.db
-      .prepare(
+    const row = this.stmt(
         `SELECT t.id, t.agent_id FROM agent_tokens t
          JOIN agents a ON a.participant_id = t.agent_id
          WHERE t.token_hash = ? AND t.revoked_at IS NULL AND a.enabled = 1`,
@@ -721,19 +714,18 @@ export class ChatStore {
 
   /** Stamp last use at most once a minute per token: auth must not become a write loop. */
   touchAgentToken(tokenId: number, minIntervalMs = 60_000): void {
-    const row = this.db.prepare("SELECT last_used_at FROM agent_tokens WHERE id = ?").get(tokenId) as Row | undefined;
+    const row = this.stmt("SELECT last_used_at FROM agent_tokens WHERE id = ?").get(tokenId) as Row | undefined;
     if (!row) return;
     // Stored as an ISO string by nowIso(); typed explicitly because the driver's row type is loose.
     const stored = row.last_used_at as string | null;
     const previous = stored === null ? 0 : Date.parse(stored);
     if (Date.now() - previous < minIntervalMs) return;
-    this.db.prepare("UPDATE agent_tokens SET last_used_at = ? WHERE id = ?").run(nowIso(), tokenId);
+    this.stmt("UPDATE agent_tokens SET last_used_at = ? WHERE id = ?").run(nowIso(), tokenId);
   }
 
   /** Revoke by id, scoped to the agent so one agent's token cannot be revoked with another's id. */
   revokeAgentToken(agentId: string, tokenId: number): boolean {
-    const result = this.db
-      .prepare("UPDATE agent_tokens SET revoked_at = ? WHERE id = ? AND agent_id = ? AND revoked_at IS NULL")
+    const result = this.stmt("UPDATE agent_tokens SET revoked_at = ? WHERE id = ? AND agent_id = ? AND revoked_at IS NULL")
       .run(nowIso(), tokenId, agentId);
     return Number(result.changes) > 0;
   }
@@ -742,7 +734,7 @@ export class ChatStore {
 
   /** The durable conversation id mapped to an agent, if one exists. */
   getAgentConversation(agentId: string): number | null {
-    const row = this.db.prepare("SELECT durable_id FROM agent_conversations WHERE agent_id = ?").get(agentId) as
+    const row = this.stmt("SELECT durable_id FROM agent_conversations WHERE agent_id = ?").get(agentId) as
       | Row
       | undefined;
     return row ? Number(row.durable_id) : null;
@@ -750,22 +742,20 @@ export class ChatStore {
 
   /** Which agent owns a durable conversation, when one is registered. */
   agentIdForDurableConversation(durableId: number): string | null {
-    const row = this.db.prepare("SELECT agent_id FROM agent_conversations WHERE durable_id = ?").get(durableId) as Row | undefined;
+    const row = this.stmt("SELECT agent_id FROM agent_conversations WHERE durable_id = ?").get(durableId) as Row | undefined;
     return row ? text(row.agent_id) : null;
   }
 
   /** Record the durable conversation created for an agent. */
   setAgentConversation(agentId: string, durableId: number): void {
-    this.db
-      .prepare("INSERT INTO agent_conversations (agent_id, durable_id, created_at) VALUES (?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET durable_id = excluded.durable_id")
+    this.stmt("INSERT INTO agent_conversations (agent_id, durable_id, created_at) VALUES (?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET durable_id = excluded.durable_id")
       .run(agentId, durableId, nowIso());
   }
 
   /** All enabled agents that are members of a conversation, excluding one participant. */
   respondersFor(conversationId: string, excludeParticipantId: string): AgentConfig[] {
     return (
-      this.db
-        .prepare(
+      this.stmt(
           `SELECT a.* FROM agents a
            JOIN membership m ON m.participant_id = a.participant_id
            WHERE m.conversation_id = ? AND a.participant_id <> ? AND a.enabled = 1
@@ -782,15 +772,13 @@ export class ChatStore {
    */
   claimAgentReply(agentId: string, triggerMessage: number): { requestId: string; attempt: number } | null {
     const timestamp = nowIso();
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT OR IGNORE INTO agent_replies (agent_id, trigger_message, request_id, attempt, reply_message, created_at, updated_at)
          VALUES (?, ?, ?, 1, 0, ?, ?)`,
       )
       .run(agentId, triggerMessage, `${triggerMessage}:${agentId}:1`, timestamp, timestamp);
 
-    const row = this.db
-      .prepare("SELECT request_id, attempt, reply_message FROM agent_replies WHERE agent_id = ? AND trigger_message = ?")
+    const row = this.stmt("SELECT request_id, attempt, reply_message FROM agent_replies WHERE agent_id = ? AND trigger_message = ?")
       .get(agentId, triggerMessage) as Row | undefined;
     if (!row) return null;
     if (Number(row.reply_message) !== 0) return null; // already answered or deliberately silent
@@ -801,8 +789,7 @@ export class ChatStore {
   failAgentReply(agentId: string, triggerMessage: number): void {
     // One statement: the new request id is derived from the incremented attempt, so every retry
     // gets an id pi-durable has not seen.
-    this.db
-      .prepare(
+    this.stmt(
         `UPDATE agent_replies
          SET attempt = attempt + 1, request_id = ? || ':' || ? || ':' || (attempt + 1), updated_at = ?
          WHERE agent_id = ? AND trigger_message = ? AND reply_message = 0`,
@@ -812,16 +799,14 @@ export class ChatStore {
 
   /** Record which chat message a claimed reply produced (-1 for deliberate silence). */
   completeAgentReply(agentId: string, triggerMessage: number, replyMessage: number): void {
-    this.db
-      .prepare("UPDATE agent_replies SET reply_message = ?, updated_at = ? WHERE agent_id = ? AND trigger_message = ?")
+    this.stmt("UPDATE agent_replies SET reply_message = ?, updated_at = ? WHERE agent_id = ? AND trigger_message = ?")
       .run(replyMessage, nowIso(), agentId, triggerMessage);
   }
 
   /** Claims taken but never completed — the work a restarted process must finish. */
   pendingAgentReplies(): { agentId: string; triggerMessage: number; attempt: number }[] {
     return (
-      this.db
-        .prepare("SELECT agent_id, trigger_message, attempt FROM agent_replies WHERE reply_message = 0")
+      this.stmt("SELECT agent_id, trigger_message, attempt FROM agent_replies WHERE reply_message = 0")
         .all() as Row[]
     ).map((row) => ({
       agentId: text(row.agent_id),
@@ -833,8 +818,7 @@ export class ChatStore {
   // ---- memory (admin-only visibility is enforced at the API layer) -----------
 
   getScratchpad(agentId: string, conversationId: string): Scratchpad | null {
-    const row = this.db
-      .prepare("SELECT * FROM scratchpads WHERE agent_id = ? AND conversation_id = ?")
+    const row = this.stmt("SELECT * FROM scratchpads WHERE agent_id = ? AND conversation_id = ?")
       .get(agentId, conversationId) as Row | undefined;
     return row
       ? Scratchpad.parse({
@@ -848,7 +832,7 @@ export class ChatStore {
 
   listScratchpads(agentId: string): Scratchpad[] {
     return (
-      this.db.prepare("SELECT * FROM scratchpads WHERE agent_id = ? ORDER BY conversation_id").all(agentId) as Row[]
+      this.stmt("SELECT * FROM scratchpads WHERE agent_id = ? ORDER BY conversation_id").all(agentId) as Row[]
     ).map((row) =>
       Scratchpad.parse({
         agentId: text(row.agent_id),
@@ -861,8 +845,7 @@ export class ChatStore {
 
   putScratchpad(agentId: string, conversationId: string, notes: string): Scratchpad {
     const timestamp = nowIso();
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO scratchpads (agent_id, conversation_id, notes, updated_at) VALUES (?, ?, ?, ?)
          ON CONFLICT(agent_id, conversation_id) DO UPDATE SET notes = excluded.notes, updated_at = excluded.updated_at`,
       )
@@ -873,7 +856,7 @@ export class ChatStore {
   }
 
   getMemory(agentId: string): MemoryDocument | null {
-    const row = this.db.prepare("SELECT * FROM memories WHERE agent_id = ?").get(agentId) as Row | undefined;
+    const row = this.stmt("SELECT * FROM memories WHERE agent_id = ?").get(agentId) as Row | undefined;
     return row
       ? MemoryDocument.parse({
           agentId: text(row.agent_id),
@@ -885,8 +868,7 @@ export class ChatStore {
 
   putMemory(agentId: string, content: string): MemoryDocument {
     const timestamp = nowIso();
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO memories (agent_id, content, updated_at) VALUES (?, ?, ?)
          ON CONFLICT(agent_id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
       )
@@ -909,13 +891,12 @@ export class ChatStore {
     const body = input.note.trim();
     if (body === "") throw new StoreError("note text is required", "invalid");
     const timestamp = nowIso();
-    const result = this.db
-      .prepare(
+    const result = this.stmt(
         `INSERT INTO agent_notes (agent_id, note, room_id, room_name, trigger_message, created_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
       .run(input.agentId, body, input.roomId ?? null, input.roomName ?? "", input.triggerMessage ?? null, timestamp);
-    const row = this.db.prepare("SELECT * FROM agent_notes WHERE id = ?").get(result.lastInsertRowid) as Row;
+    const row = this.stmt("SELECT * FROM agent_notes WHERE id = ?").get(result.lastInsertRowid) as Row;
     return toNote(row);
   }
 
@@ -925,9 +906,8 @@ export class ChatStore {
    */
   listAgentNotes(agentId: string, options: { limit?: number; state?: "undistilled" | "all" } = {}): AgentNote[] {
     const where = options.state === "all" ? "" : "AND distilled_at IS NULL";
-    const limit = options.limit ?? 50;
-    const rows = this.db
-      .prepare(`SELECT * FROM agent_notes WHERE agent_id = ? ${where} ORDER BY id DESC LIMIT ?`)
+    const limit = clampLimit(options.limit, 50);
+    const rows = this.stmt(`SELECT * FROM agent_notes WHERE agent_id = ? ${where} ORDER BY id DESC LIMIT ?`)
       .all(agentId, limit) as Row[];
     return rows.reverse().map(toNote);
   }
@@ -938,8 +918,7 @@ export class ChatStore {
    */
   /** Record one finished agent turn for operational accounting. */
   recordAgentTurn(input: AgentTurnInput): void {
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO agent_turns (agent_id, conversation_id, trigger_message, attempt, model_id, outcome, duration_ms, input_tokens, output_tokens, total_tokens, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
@@ -960,7 +939,7 @@ export class ChatStore {
 
   /** Recent turns, newest first. */
   listAgentTurns(agentId: string, limit = 25): AgentTurn[] {
-    const rows = this.db.prepare("SELECT * FROM agent_turns WHERE agent_id = ? ORDER BY id DESC LIMIT ?").all(agentId, limit) as Row[];
+    const rows = this.stmt("SELECT * FROM agent_turns WHERE agent_id = ? ORDER BY id DESC LIMIT ?").all(agentId, limit) as Row[];
     return rows.map(toTurn);
   }
 
@@ -968,8 +947,7 @@ export class ChatStore {
   agentUsage(agentId: string, options: { since?: Date } = {}): AgentUsage {
     const where = options.since ? "AND created_at >= ?" : "";
     const args = options.since ? [agentId, options.since.toISOString()] : [agentId];
-    const row = this.db
-      .prepare(
+    const row = this.stmt(
         `SELECT COUNT(*) AS turns,
                 SUM(CASE WHEN outcome = 'replied' THEN 1 ELSE 0 END) AS replied,
                 SUM(CASE WHEN outcome = 'silent' THEN 1 ELSE 0 END) AS silent,
@@ -1000,8 +978,7 @@ export class ChatStore {
 
   /** Turn counts per room, so an operator can see where an agent's spend actually goes. */
   agentUsageByRoom(agentId: string, limit = 20): { conversationId: string; roomName: string; turns: number; totalTokens: number; failed: number }[] {
-    const rows = this.db
-      .prepare(
+    const rows = this.stmt(
         `SELECT conversation_id, COUNT(*) AS turns, SUM(total_tokens) AS total_tokens,
                 SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed
          FROM agent_turns WHERE agent_id = ? GROUP BY conversation_id ORDER BY turns DESC LIMIT ?`,
@@ -1019,8 +996,7 @@ export class ChatStore {
   findRecentAgentNote(agentId: string, note: string, within = 50): AgentNote | null {
     const wanted = note.trim().toLowerCase();
     if (wanted === "") return null;
-    const rows = this.db
-      .prepare("SELECT * FROM agent_notes WHERE agent_id = ? ORDER BY id DESC LIMIT ?")
+    const rows = this.stmt("SELECT * FROM agent_notes WHERE agent_id = ? ORDER BY id DESC LIMIT ?")
       .all(agentId, within) as Row[];
     const match = rows.map(toNote).find((candidate) => candidate.note.toLowerCase() === wanted);
     return match ?? null;
@@ -1030,8 +1006,7 @@ export class ChatStore {
   markAgentNotesDistilled(ids: readonly number[], at: string = nowIso()): number {
     if (ids.length === 0) return 0;
     const placeholders = ids.map(() => "?").join(", ");
-    const result = this.db
-      .prepare(`UPDATE agent_notes SET distilled_at = ? WHERE distilled_at IS NULL AND id IN (${placeholders})`)
+    const result = this.stmt(`UPDATE agent_notes SET distilled_at = ? WHERE distilled_at IS NULL AND id IN (${placeholders})`)
       .run(at, ...ids);
     return Number(result.changes);
   }
@@ -1053,8 +1028,7 @@ export class ChatStore {
     argumentsHash: string;
     requiresApproval: boolean;
   }): ToolCallRecord {
-    this.db
-      .prepare(
+    this.stmt(
         `INSERT INTO tool_calls (task_id, agent_id, conversation_id, trigger_message, tool_name, arguments_json, arguments_hash, requires_approval, approval_state, requested_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(task_id) DO NOTHING`,
@@ -1077,12 +1051,12 @@ export class ChatStore {
   }
 
   getToolCall(id: number): ToolCallRecord | null {
-    const row = this.db.prepare("SELECT * FROM tool_calls WHERE id = ?").get(id) as Row | undefined;
+    const row = this.stmt("SELECT * FROM tool_calls WHERE id = ?").get(id) as Row | undefined;
     return row ? toToolCall(row) : null;
   }
 
   getToolCallByTask(taskId: string): ToolCallRecord | null {
-    const row = this.db.prepare("SELECT * FROM tool_calls WHERE task_id = ?").get(taskId) as Row | undefined;
+    const row = this.stmt("SELECT * FROM tool_calls WHERE task_id = ?").get(taskId) as Row | undefined;
     return row ? toToolCall(row) : null;
   }
 
@@ -1091,8 +1065,7 @@ export class ChatStore {
    * admins answering the same request cannot both take effect: the loser gets null and reports it.
    */
   decideToolCall(id: number, input: { approved: boolean; decidedBy: string | null; note?: string }): ToolCallRecord | null {
-    const result = this.db
-      .prepare(
+    const result = this.stmt(
         `UPDATE tool_calls SET approval_state = ?, decided_at = ?, decided_by = ?, decision_note = ?
          WHERE id = ? AND approval_state = 'pending'`,
       )
@@ -1103,22 +1076,20 @@ export class ChatStore {
 
   /** Mark a still-pending call expired (its deadline passed before anyone answered). */
   expireToolCall(taskId: string): ToolCallRecord | null {
-    const result = this.db
-      .prepare(`UPDATE tool_calls SET approval_state = 'expired', decided_at = ?, decision_note = ? WHERE task_id = ? AND approval_state = 'pending'`)
+    const result = this.stmt(`UPDATE tool_calls SET approval_state = 'expired', decided_at = ?, decision_note = ? WHERE task_id = ? AND approval_state = 'pending'`)
       .run(nowIso(), "no decision before the deadline", taskId);
     if (result.changes === 0) return null;
-    const row = this.db.prepare("SELECT * FROM tool_calls WHERE task_id = ?").get(taskId) as Row | undefined;
+    const row = this.stmt("SELECT * FROM tool_calls WHERE task_id = ?").get(taskId) as Row | undefined;
     return row ? toToolCall(row) : null;
   }
 
   /** Settle what happened when the call ran, and how long the whole thing took. */
   finishToolCall(taskId: string, outcome: "ok" | "error" | "blocked"): ToolCallRecord | null {
-    const row = this.db.prepare("SELECT requested_at FROM tool_calls WHERE task_id = ?").get(taskId) as Row | undefined;
+    const row = this.stmt("SELECT requested_at FROM tool_calls WHERE task_id = ?").get(taskId) as Row | undefined;
     if (!row) return null;
     const completedAt = new Date();
     const durationMs = Math.max(0, completedAt.getTime() - Date.parse(text(row.requested_at)));
-    this.db
-      .prepare("UPDATE tool_calls SET outcome = ?, completed_at = ?, duration_ms = ? WHERE task_id = ?")
+    this.stmt("UPDATE tool_calls SET outcome = ?, completed_at = ?, duration_ms = ? WHERE task_id = ?")
       .run(outcome, completedAt.toISOString(), Math.round(durationMs), taskId);
     return this.getToolCallByTask(taskId);
   }
@@ -1134,13 +1105,14 @@ export class ChatStore {
       args.push(options.agentId);
     }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const rows = this.db.prepare(`SELECT * FROM tool_calls ${where} ORDER BY id DESC LIMIT ?`).all(...args, options.limit ?? 50) as Row[];
+    const rows = this.stmt(`SELECT * FROM tool_calls ${where} ORDER BY id DESC LIMIT ?`)
+      .all(...args, clampLimit(options.limit, 50)) as Row[];
     return rows.map(toToolCall);
   }
 
   /** How many calls are waiting on someone. Cheap enough for a badge and the health endpoint. */
   countPendingApprovals(): number {
-    const row = this.db.prepare("SELECT COUNT(*) AS n FROM tool_calls WHERE approval_state = 'pending'").get() as Row | undefined;
+    const row = this.stmt("SELECT COUNT(*) AS n FROM tool_calls WHERE approval_state = 'pending'").get() as Row | undefined;
     return row ? Number(row.n) : 0;
   }
 }

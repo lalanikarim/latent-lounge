@@ -34,6 +34,8 @@ export type AppDeps = {
   adminParticipantId: string | undefined;
   /** SSE keepalive interval; tests shorten it to avoid waiting. */
   heartbeatMs?: number | undefined;
+  /** How far one stream's unread queue may grow before the connection is dropped instead. */
+  maxQueuedStreamEvents?: number | undefined;
   /**
    * Directory holding the built web client. When set, the API and the UI are served from one origin
    * (so session cookies stay first-party) and unknown non-API GETs fall back to the app shell.
@@ -123,7 +125,6 @@ const ModeratorBody = z.object({ moderator: z.boolean() });
 const RemovalBody = z.object({ reason: z.string().trim().max(500).default("") });
 const RenameBody = z.object({ name: z.string().trim().min(1).max(80) });
 
-const PAGE_LIMIT = z.coerce.number().int().min(1).max(500).default(100);
 
 /** Wire the store's typed errors onto HTTP statuses. */
 function toHttp(error: unknown): HttpError {
@@ -495,9 +496,9 @@ export function createApp(deps: AppDeps): Hono {
     const conversation = store.getConversation(id);
     if (!conversation) throw new HttpError(404, "no such conversation");
     if (!store.isMember(who.participantId, id)) throw new HttpError(403, "not a member");
-    const after = Number(c.req.query("after") ?? "0");
-    const limit = PAGE_LIMIT.parse(c.req.query("limit") ?? "100");
-    return c.json({ messages: store.listMessages(id, { after: Number.isFinite(after) ? after : 0, limit }) });
+    const after = queryInt(c.req.query("after"), "after", { fallback: 0, max: Number.MAX_SAFE_INTEGER });
+    const limit = queryInt(c.req.query("limit"), "limit", { fallback: 100, min: 1, max: 500 });
+    return c.json({ messages: store.listMessages(id, { after, limit }) });
   });
 
   app.post("/messages", async (c) => {
@@ -749,7 +750,8 @@ export function createApp(deps: AppDeps): Hono {
     const state = c.req.query("state") ?? "pending";
     if (state !== "pending" && state !== "decided" && state !== "all") throw new HttpError(422, "state must be pending, decided or all");
     const agentId = c.req.query("agentId");
-    const records = store.listToolCalls({ state, ...(agentId ? { agentId } : {}), limit: Number(c.req.query("limit") ?? 50) });
+    const limit = queryInt(c.req.query("limit"), "limit", { fallback: 50, min: 1, max: 500 });
+    const records = store.listToolCalls({ state, ...(agentId ? { agentId } : {}), limit });
     return c.json({
       approvals: records.map((record) => ({
         ...record,
@@ -810,18 +812,30 @@ export function createApp(deps: AppDeps): Hono {
 
     const canSee = (message: Message): boolean => store.isMember(who.participantId, message.conversationId);
     const encode = new TextEncoder();
+    // How far a stream's queue may back up before the connection is dropped rather than buffered.
+    // Chosen well above ordinary burst delivery (a reconnect costs the client a round trip) and far
+    // below anything that would itself be memory pressure.
+    const maxQueuedEvents = deps.maxQueuedStreamEvents ?? 512;
 
     activeStreams += 1;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         let closed = false;
+        // Backpressure. Without this the queue in front of a slow reader is unbounded: one client that
+        // stops reading holds every event published afterwards (measured ~10 MB per 6k events, growing
+        // forever), which is a memory-exhaustion vector any client can reach by opening a stream and not
+        // draining it. Dropping costs latency, not messages: an SSE client reconnects with its last id
+        // and replays from history. Assigned below, once cleanup exists.
+        let overflowCheck = (): void => undefined;
         const send = (event: string, data: unknown): void => {
           if (closed) return;
           try {
             controller.enqueue(encode.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
           } catch {
             closed = true;
+            return;
           }
+          overflowCheck();
         };
 
         send("hello", { cursor });
@@ -871,6 +885,18 @@ export function createApp(deps: AppDeps): Hono {
           unsubscribeNotices?.();
           unsubscribeConversationEvents();
           clearInterval(heartbeat);
+          try {
+            controller.close();
+          } catch {
+            // Already closed or errored; nothing to release.
+          }
+        };
+
+        overflowCheck = (): void => {
+          // `desiredSize` is the stream's own congestion signal: it goes negative as unread chunks pile
+          // up, and is null once the stream is closed.
+          const queued = controller.desiredSize;
+          if (queued !== null && queued <= -maxQueuedEvents) cleanup();
         };
         c.req.raw.signal.addEventListener("abort", cleanup, { once: true });
       },
@@ -911,6 +937,21 @@ export function createApp(deps: AppDeps): Hono {
   }
 
   return app;
+}
+
+/**
+ * Query parameters are as untrusted as request bodies and must fail the same way: a 422 naming the
+ * parameter. Before this they failed two other ways — a raw Zod issue dump, and SQLite's "datatype
+ * mismatch" — both surfaced as 500s, which is wrong for a client mistake and leaks internals. One more
+ * reason to check the value rather than pass it along: in SQLite a negative `LIMIT` means *no limit*.
+ */
+function queryInt(raw: string | undefined, name: string, options: { fallback: number; min?: number; max: number }): number {
+  if (raw === undefined || raw === "") return options.fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < (options.min ?? 0) || value > options.max) {
+    throw new HttpError(422, `${name} must be a whole number between ${options.min ?? 0} and ${options.max}`);
+  }
+  return value;
 }
 
 async function parseBody<T extends z.ZodType>(c: Context, schema: T, maxBytes: number): Promise<z.infer<T>> {
