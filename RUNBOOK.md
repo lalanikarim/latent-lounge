@@ -81,6 +81,12 @@ Consequences worth knowing:
 
 - A reply is posted at most once per attempt; a crash between posting and settling is resolved by the
   recovery pass rather than duplicated.
+- **The claim is taken when a turn starts, not when its trigger is accepted.** Triggers still waiting in
+  the runtime's in-memory queue when the process dies are lost, and nothing reports them — `/healthz`
+  shows `pendingTurns: 0` afterwards. Measured in `scripts/spike-resume.mjs`: with four triggers posted
+  and a slow endpoint, a mid-flight `SIGKILL` left two of them never reaching the model. So after a crash
+  or deploy, an agent may silently ignore messages sent shortly before it. Fixing this means opening the
+  ledger row at accept time (tracked as P0 in `SPIKE-HA.md`).
 - `afterFailedRun: "continue"` means a wedged or erroring endpoint does not block the room's queue —
   the next message starts a new run. Failed turns are recorded with outcome `failed`.
 - Deliberate silence (`NO_REPLY`) settles the claim as answered with no reply message; it is not
@@ -274,6 +280,13 @@ correctly.
 ## Known limits
 
 - Single process, single writer. No HA, no Postgres backend yet; scale by running isolated servers.
+  Measured ceilings and the reasoning behind that choice are in `SPIKE-HA.md`; in short, ~4k messages/s
+  of writes (far above this deployment) but live delivery costs work per subscriber per message, so a
+  few hundred concurrent SSE clients is the practical limit — and running a second process against the
+  same `DATA_DIR` does **not** give HA: reads share the log, but live events never cross processes, each
+  process keeps its own rate limits, and pending agent turns are not picked up by another process.
+- Slow SSE consumers are disconnected rather than buffered (512 unread events). Expect occasional
+  reconnects from clients on bad connections; they resume from their cursor with nothing lost.
 - Guests cannot be revoked individually (no per-token revocation list). Moderators exist but moderate
   globally: there is no per-room assignment, and one mute at a time per person per room.
 - SSE reconnects resume from the client's cursor; a client offline for a long time backfills from

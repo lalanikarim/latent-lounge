@@ -11,9 +11,9 @@ shipping the exact risk the gate exists to close.
 | --- | --- | --- | --- |
 | 7.1 | Agent API tokens (autonomous access) | — | done |
 | 7.2 | Approval gates + tool audit trail | 7.1 (agents act as principals) | done |
-| 7.3 | Tool-enabled agents: web fetch under the gate | 7.2 | planned |
-| 7.4 | Moderation role + attachments | — | planned |
-| 7.5 | Postgres / HA spike (research, go/no-go) | — | planned |
+| 7.3 | Tool-enabled agents: web fetch under the gate | 7.2 | done |
+| 7.4 | Moderation role + attachments | — | done |
+| 7.5 | Postgres / HA spike (research, go/no-go) | — | done — **no-go**, see [SPIKE-HA.md](SPIKE-HA.md) |
 
 ---
 
@@ -168,6 +168,17 @@ go/no-go with numbers, not a migration.
 
 **Exit criteria.** A document that answers: what breaks today under load, what the smallest credible
 HA shape is, and whether it is worth it for the deployments we actually have.
+
+**Outcome — no-go, with three fixes pulled forward.** [SPIKE-HA.md](SPIKE-HA.md) carries the numbers.
+The database was never the constraint (~4k msg/s of writes, 2,000/2,000 acknowledged writes survived
+`SIGKILL`); live delivery is, at one membership check and one queue entry per subscriber per message.
+pi-durable ships no shared-storage backend, which is what actually blocks HA — the chat log could move
+to Postgres tomorrow and agents still could not fail over. Landed from the spike: prepared-statement
+reuse (+40% fan-out throughput, +28% concurrent writes), bounded SSE queueing per subscriber (one client
+could previously grow server memory without limit), and the WAL startup race that killed a second process
+booted against the same `DATA_DIR`. The spike also found a correctness bug larger than HA itself — see
+`SPIKE-HA.md` §4, tracked as P0: reply claims are opened when a turn starts, so triggers queued in memory
+vanish on crash without surfacing anywhere.
 
 ---
 

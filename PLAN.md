@@ -276,7 +276,10 @@ Broken out with design sketches, exit criteria and ordering rationale in
 - **7.2** ✅ Approval gates for external side effects + tool audit trail — deliberately *before* tools.
 - **7.3** ✅ Tool-enabled agents: web fetch under the gate (per-agent host policy, SSRF guards).
 - **7.4** ✅ Moderator role (remove/restore with tombstone overlay, per-room mute, rename) + content-addressed attachments with byte-sniffed types.
-- **7.5** Postgres / HA spike — research and written go/no-go, not a migration.
+- **7.5** ✅ Postgres / HA spike — **no-go**, with numbers ([SPIKE-HA.md](SPIKE-HA.md)): SQLite was never the
+  limit, live fan-out is; pi-durable has no shared backend, so HA is blocked on the agent half regardless.
+  Landed prepared-statement reuse, bounded SSE queueing, and a WAL startup fix. Opened as follow-up: reply
+  claims must be persisted at accept time (accepted messages can currently vanish on crash).
 
 ## Cross-cutting rules
 
