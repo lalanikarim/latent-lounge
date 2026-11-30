@@ -67,6 +67,19 @@ export const AgentConfig = z.object({
 });
 export type AgentConfig = z.infer<typeof AgentConfig>;
 
+/** One deliberate note written through the agent's `remember` tool. */
+export const AgentNote = z.object({
+  id: z.number().int(),
+  agentId: z.string(),
+  note: z.string(),
+  roomId: z.string().nullable(),
+  roomName: z.string(),
+  triggerMessage: z.number().int().nullable(),
+  createdAt: z.string(),
+  distilledAt: z.string().nullable(),
+});
+export type AgentNote = z.infer<typeof AgentNote>;
+
 export const Scratchpad = z.object({
   agentId: z.string(),
   conversationId: z.string(),

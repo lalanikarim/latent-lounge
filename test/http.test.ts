@@ -502,6 +502,68 @@ describe("room membership management (admin)", () => {
   });
 });
 
+describe("agent memory view and tool policy", () => {
+  const adminHeaders = () => ({ ...json, ...bearer(harness.adminToken) });
+
+  const createAgent = async (name: string, extra: Record<string, unknown> = {}) => {
+    const res = await harness.app.request("/agents", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ displayName: name, persona: "", baseUrl: "http://127.0.0.1:9/v1", modelId: "m", ...extra }),
+    });
+    expect(res.status).toBe(201);
+    return (await res.json()) as { participant: { id: string } };
+  };
+
+  it("shows deliberate notes, newest first, and separates distilled ones", async () => {
+    const agent = await createAgent("Nova");
+    const adminId = harness.store.listParticipants().find((p) => p.isAdmin)?.id ?? "";
+    const room = harness.store.createRoom({ name: "lobby", createdBy: adminId });
+
+    const first = harness.store.addAgentNote({ agentId: agent.participant.id, note: "Karim likes short answers", roomId: room.id, roomName: "lobby" });
+    harness.store.addAgentNote({ agentId: agent.participant.id, note: "Launch is Friday", roomId: room.id, roomName: "lobby" });
+    harness.store.markAgentNotesDistilled([first.id]);
+
+    const view = (await (await harness.app.request(`/agents/${agent.participant.id}/memory`, { headers: adminHeaders() })).json()) as {
+      notes: { note: string; roomName: string; distilledAt: string | null }[];
+    };
+    expect(view.notes.map((n) => n.note)).toEqual(["Launch is Friday"]);
+
+    const everything = (await (await harness.app.request(`/agents/${agent.participant.id}/memory?all=1`, { headers: adminHeaders() })).json()) as {
+      notes: { note: string; distilledAt: string | null }[];
+    };
+    expect(everything.notes).toHaveLength(2);
+    expect(everything.notes[0]?.distilledAt).not.toBeNull();
+  });
+
+  it("refuses a tool policy naming a tool that does not exist", async () => {
+    const granted = await createAgent("Rememberer", { toolPolicy: ["remember"] });
+    expect(granted).toBeTruthy();
+
+    const typo = await harness.app.request("/agents", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ displayName: "Typo", persona: "", baseUrl: "http://127.0.0.1:9/v1", modelId: "m", toolPolicy: ["remmber"] }),
+    });
+    expect(typo.status).toBe(422);
+    expect(JSON.stringify(await typo.json())).toContain("remmber");
+
+    const patch = await harness.app.request(`/agents/${granted.participant.id}`, {
+      method: "PATCH",
+      headers: adminHeaders(),
+      body: JSON.stringify({ toolPolicy: ["shell"] }),
+    });
+    expect(patch.status).toBe(422);
+  });
+
+  it("keeps the memory view admin-only", async () => {
+    const agent = await createAgent("Private");
+    const guest = await harness.guest();
+    const res = await harness.app.request(`/agents/${agent.participant.id}/memory`, { headers: bearer(guest) });
+    expect(res.status).toBe(403);
+  });
+});
+
 describe("conversation views and model discovery", () => {
   const adminHeaders = () => ({ ...json, ...bearer(harness.adminToken) });
 

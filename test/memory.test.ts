@@ -110,6 +110,7 @@ describe("memory injection", () => {
   });
 
   it("never leaks another room's notes into a room's context", async () => {
+    store.join(agentId, roomB);
     const memory = createMemoryManager(store, {});
     await memory.record(agentId, message({ conversationId: roomB, body: "secret beta plan" }), null);
 
@@ -138,5 +139,72 @@ describe("distillation prompts", () => {
     expect(prompt).toContain("100 characters");
     expect(prompt).toContain("Current:\nold");
     expect(prompt).toContain("New material:\nnew");
+  });
+});
+
+describe("deliberate notes (remember tool backing store)", () => {
+  const manager = (calls: DistillRequest[] = [], options = {}) => ({
+    calls,
+    memory: createMemoryManager(store, { distiller: fakeDistiller(calls), maxNotesBeforeFold: 3, ...options }),
+  });
+
+  it("stores a note once and attributes it to the room", () => {
+    const { memory } = manager();
+    const first = memory.remember(agentId, { note: "Karim has a cat named Miso", roomId: roomA, roomName: "alpha", triggerMessage: 7 });
+    const again = memory.remember(agentId, { note: "  karim has a cat named miso  ", roomId: roomA, roomName: "alpha", triggerMessage: 8 });
+
+    expect(first.saved).toBe(true);
+    expect(again.saved).toBe(false);
+    expect(again.reason).toBe("duplicate");
+
+    const notes = store.listAgentNotes(agentId);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]?.roomName).toBe("alpha");
+    expect(notes[0]?.triggerMessage).toBe(7);
+  });
+
+  it("renders notes in the injected memory block, separate from long-term memory", () => {
+    const { memory } = manager();
+    memory.remember(agentId, { note: "Priya owns the billing service", roomId: roomA, roomName: "alpha", triggerMessage: null });
+
+    const block = memory.contextFor(agentId, roomA);
+    expect(block).toContain("<your_memory>");
+    expect(block).toContain("What you decided to remember:");
+    expect(block).toContain("Priya owns the billing service");
+
+    // A room the agent is not party to gets no memory block at all.
+    expect(memory.contextFor(agentId, roomB)).toBe("");
+    store.join(agentId, roomB);
+    expect(memory.contextFor(agentId, roomB)).toContain("Priya owns the billing service");
+  });
+
+  it("folds accumulated notes into long-term memory through the notes distiller", async () => {
+    const calls: DistillRequest[] = [];
+    const { memory } = manager(calls);
+    for (const note of ["a fact", "another fact", "third fact"]) {
+      memory.remember(agentId, { note, roomId: roomA, roomName: "alpha", triggerMessage: null });
+    }
+
+    await memory.record(agentId, message(), "reply"); // any turn triggers the fold check
+
+    const notesCall = calls.find((call) => call.incoming.includes("third fact"));
+    expect(notesCall?.kind).toBe("distill"); // deliberate notes merge into the long-term document
+    expect(notesCall?.incoming).toContain("(in alpha)");
+    expect(store.getMemory(agentId)?.content).toContain("[distill]");
+    expect(store.listAgentNotes(agentId)).toHaveLength(0);
+  });
+
+  it("keeps notes when the notes distiller fails", async () => {
+    const memory = createMemoryManager(store, {
+      maxNotesBeforeFold: 3,
+      distiller: async (request) => (request.incoming.includes("three") ? null : `[${request.kind}] ${request.incoming}`),
+    });
+    for (const note of ["one", "two", "three"]) {
+      memory.remember(agentId, { note, roomId: roomA, roomName: "alpha", triggerMessage: null });
+    }
+    await memory.record(agentId, message(), "reply");
+
+    expect(store.listAgentNotes(agentId)).toHaveLength(3); // nothing lost on failure
+    expect(store.getMemory(agentId)).toBeNull();
   });
 });

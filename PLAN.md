@@ -12,7 +12,7 @@ _Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No
 | 3 — durable agent runtime | ✅ complete (`feature/phase-3-agent-runtime`) — 58 tests; real-model end-to-end reply + SIGKILL crash-resume verified |
 | 4 — agent memory | ✅ complete (`feature/phase-4-agent-memory`) — scratchpad per room + distilled long-term doc, injection, admin view; 75 tests; live distillation verified against a real model |
 | 5 — web UI | ✅ complete (`feature/phase-5-web-ui`) — React/Vite/Tailwind client in `web/`, SSE cursor reconnect, optimistic sends, admin agent CRUD + model discovery + memory view; 93 tests (11 in the workspace); browser e2e green incl. live agent reply over SSE |
-| 5.5 — agent memory tool (hybrid C) | next — decision recorded, see Phase 5.5 |
+| 5.5 — agent memory tool (hybrid C) | ✅ done — `remember` tool + notes store, 104 tests, live-verified |
 | 6 — hardening | not started |
 | 7 — stretch | post-MVP |
 
@@ -170,24 +170,57 @@ real local model arriving over SSE without a reload.
 
 Exit criteria: browser e2e green; admin views render agent memories.
 
-## Phase 5.5 — Agent memory tool (next)
+## Phase 5.5 — Agent memory tool ✅
 
 Goal: let agents write their own memory instead of relying only on the automatic pass, without
-losing the safety net that pass provides. Decision: **hybrid C** — a narrow `remember()` tool over
-pi-durable documents, automatic distillation kept as a backstop.
+losing the safety net that pass provides. Decision: **hybrid C** — a narrow `remember` tool plus the
+automatic distillation backstop, gated by the per-agent `tool_policy` column.
 
-- Expose one model-facing tool via pi-durable's `defineTool`, wired per conversation with
-  `configure({ tools, modelTools })`; the unused `agents.tool_policy` column becomes the per-agent
-  switch for it.
-- Primitives used: `api.commit(tx => tx.doc(token))` on CRDT documents for durable notes, `section()`
-  to render them into the system prompt, and structured input entries (`submit({ entry })`) so a note's
-  provenance (room, trigger message) is durable data rather than prose.
-- The automatic scratchpad/distillation pass stays: agents that never call the tool still remember.
-- Two carry-over fixes land with it: room identity as a structured entry on `submit()` instead of only
-  in prompt text, and running distillation from the harness `afterRun` hook so it leaves the reply path.
+- **Tool:** `src/agent/tools.ts` defines `remember` with `defineTool` + `@earendil-works/pi-schema`,
+  installed as the `modelchat-memory` extension; `toolPolicyFor()` maps an agent's stored policy onto
+  `configure({ extensions, modelTools })`. Not granted → extension removed, so the tool never reaches
+  that model's tool list. Its write is deduplicated, which is what makes declaring `replay: "safe"`
+  honest rather than hopeful.
+- **Store (migration v3):** `agent_notes` — one deliberate note per row with room attribution
+  (`room_id`, `room_name`, `trigger_message`) and a `distilled_at` marker. Repository: `addAgentNote`,
+  `listAgentNotes({state, limit})`, `findRecentAgentNote`, `markAgentNotesDistilled`,
+  `agentIdForDurableConversation`.
+- **Memory manager:** `remember()` with a replay guard (the same note within five minutes resolves to
+  the existing row); `foldNotes()` merges accumulated notes into long-term memory once eight pile up,
+  writing long term *before* marking anything distilled so a failed fold loses nothing. Notes render
+  in `<your_memory>` under "What you decided to remember", separate from long-term memory and the room
+  scratchpad.
+- **Runtime:** memory setup moved before the harness opens so the tool closes over it; a per-agent
+  `afterMemory` chain runs note/distillation passes off the reply path (serialized per agent, tracked
+  by `idle()`/`stop()`) — this is the `afterRun` fix from the plan, done as an explicit chain because
+  the harness hook would serialize model calls behind memory work; `activeTurns` gives an in-flight
+  tool call its room; turns submit with a structured entry (`modelchat.chat_turn`) so provenance is
+  durable data, not prose.
+- **API:** `GET /agents/:id/memory` returns `notes` (undistilled by default, `?all=1` for folded);
+  agent create/patch reject policies naming unknown tools (422) so a typo can't look like permission.
+- **Web:** memory tab shows "Notes it chose to keep" with room attribution and a distilled toggle; the
+  agent form has a `remember` checkbox; the agents table lists each agent's tools.
+- **Entry point:** `src/main.ts` exports `startServer(overrides)` and auto-runs only when executed
+  directly, so tooling can start the real composition on an ephemeral port.
 
-Exit criteria: an agent can persist a fact by calling `remember()` and recall it in another room after
-its scratchpad has rolled over; disabling the tool per agent hides it from that model's tool list.
+**Verification:** 104 tests (was 93): tool offered only under policy and withheld from a second agent
+in the same runtime; note persisted with provenance and visible in later prompts; repeated note lands
+once; notes fold and are marked distilled; notes survive a failed fold; per-room memory isolation; HTTP
+view + policy validation. **Live against a real model** (`scripts/smoke-live.mjs` with
+`MC_SMOKE_TOOL_CALLS=1`): the model called `remember` mid-turn, the note stored as
+`{roomName: "smoke-room", triggerMessage: 1}`, and in a different room it answered "You have a cat
+named Miso who hates baths."
+
+**Judgment calls:** notes live in a SQL table rather than CRDT documents — one process owns the store,
+so merge semantics buy nothing today while ordering, attribution and queries buy a lot; the memory
+manager remains the seam for swapping to documents later. `remember` writes through the store instead
+of `api.commit(tx => tx.doc(...))` for the same reason, and returns a one-word tool result to keep
+transcript context cheap. The fold reuses the existing `"distill"` kind: it names the document being
+rewritten, not the source of the input.
+
+**Risk:** a model that never calls the tool simply keeps Phase 4 behavior — graceful, not broken. The
+five-minute replay window means a much older crash-replay could double-write; duplicates are harmless
+to memory quality and the fold merges them anyway.
 
 ## Phase 6 — Hardening & launch prep
 

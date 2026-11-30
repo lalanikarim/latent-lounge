@@ -409,3 +409,114 @@ describe("agent memory in the turn pipeline", () => {
     expect(lastTurn?.content).not.toContain("<your_memory>");
   });
 });
+
+/** Tool declarations as an OpenAI-compatible request carries them. */
+const toolNames = (body: unknown): string[] => {
+  const tools = (body as { tools?: { function?: { name?: string } }[] }).tools ?? [];
+  return tools.map((tool) => tool.function?.name ?? "");
+};
+
+describe("remember tool (agent-written memory)", () => {
+  const makeToolAgent = async (name: string, policy: string[]) => {
+    const { participant } = store.createAgent({
+      displayName: name,
+      persona: "You are brief.",
+      baseUrl: mock.baseUrl,
+      modelId: "test-model",
+      toolPolicy: policy,
+    });
+    runtime = await createAgentRuntime({ store, bus, dataDir: dir, autoTrigger: false, settings: { retry: { enabled: false } } });
+    return participant;
+  };
+
+  const roomWith = (humanName: string) => {
+    const human = store.createParticipant({ kind: "human", displayName: humanName });
+    const room = store.createRoom({ name: "lobby", createdBy: human.id });
+    return { human, room };
+  };
+
+  it("offers the tool only to agents whose policy enables it", async () => {
+    const enabled = await makeToolAgent("Rememberer", ["remember"]);
+    const { human, room } = roomWith("Karim");
+    store.join(enabled.id, room.id);
+    mock.enqueue({ content: "hi" });
+    await runtime.runTurn(enabled.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "hello" }));
+
+    const offered = toolNames(mock.requests.at(-1)?.body);
+    expect(offered).toContain("remember");
+
+    // A second agent without the policy must not see it, in the same runtime.
+    const plain = store.createAgent({ displayName: "Plain", persona: "", baseUrl: mock.baseUrl, modelId: "test-model" }).participant.id;
+    store.join(plain, room.id);
+    mock.enqueue({ content: "hi too" });
+    await runtime.runTurn(plain, store.postMessage({ conversationId: room.id, authorId: human.id, body: "hello plain" }));
+
+    expect(toolNames(mock.requests.at(-1)?.body)).not.toContain("remember");
+  });
+
+  it("persists a note the model writes, with room provenance", async () => {
+    const agent = await makeToolAgent("Rememberer", ["remember"]);
+    const { human, room } = roomWith("Karim");
+    store.join(agent.id, room.id);
+
+    mock.enqueue({ toolCalls: [{ id: "call-1", name: "remember", arguments: { text: "Karim prefers short answers." } }] });
+    mock.enqueue({ content: "Noted — short it is." });
+
+    const trigger = store.postMessage({ conversationId: room.id, authorId: human.id, body: "please keep answers short" });
+    const reply = await runtime.runTurn(agent.id, trigger);
+
+    expect(reply?.body).toBe("Noted — short it is.");
+    const notes = store.listAgentNotes(agent.id);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]?.note).toBe("Karim prefers short answers.");
+    expect(notes[0]?.roomId).toBe(room.id);
+    expect(notes[0]?.roomName).toBe("lobby");
+    expect(notes[0]?.triggerMessage).toBe(trigger.id);
+
+    // The tool result the model saw was tiny, and the turn entry carries provenance durably.
+    const sent = mock.requests.at(-1)?.body as { messages: { role: string; content: unknown }[] };
+    const toolResult = JSON.stringify(sent.messages);
+    expect(toolResult).toContain("noted");
+
+    // And the note reaches later prompts as memory.
+    mock.enqueue({ content: "understood" });
+    await runtime.runTurn(agent.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "how are you" }));
+    const nextPrompt = (mock.requests.at(-1)?.body as { messages: { role: string; content: string }[] }).messages.at(-1)?.content ?? "";
+    expect(nextPrompt).toContain("Karim prefers short answers.");
+  });
+
+  it("lands the same note once, however often it is asked for", async () => {
+    const agent = await makeToolAgent("Repeater", ["remember"]);
+    const { human, room } = roomWith("Karim");
+    store.join(agent.id, room.id);
+
+    for (const turn of ["first", "second"]) {
+      mock.enqueue({ toolCalls: [{ id: `call-${turn}`, name: "remember", arguments: { text: "The launch is on Friday." } }] });
+      mock.enqueue({ content: "ok" });
+      await runtime.runTurn(agent.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: turn }));
+    }
+
+    expect(store.listAgentNotes(agent.id)).toHaveLength(1);
+  });
+
+  it("folds deliberate notes into long-term memory and marks them distilled", async () => {
+    const agent = await makeToolAgent("Folder", ["remember"]);
+    const { human, room } = roomWith("Karim");
+    store.join(agent.id, room.id);
+
+    // Eight notes is the default fold threshold; the distiller answers with merged text.
+    for (let index = 0; index < 8; index += 1) {
+      store.addAgentNote({ agentId: agent.id, note: `fact ${index}`, roomId: room.id, roomName: "lobby" });
+    }
+    mock.enqueue({ content: "hi" });
+    // Second request is the distiller pass; whatever it returns becomes long-term memory.
+    mock.enqueue({ content: "merged notes including fact 7" });
+    await runtime.runTurn(agent.id, store.postMessage({ conversationId: room.id, authorId: human.id, body: "trigger the memory pass" }));
+    await runtime.idle();
+
+    const memory = store.getMemory(agent.id)?.content ?? "";
+    expect(memory).toContain("fact 7");
+    expect(store.listAgentNotes(agent.id)).toHaveLength(0); // all folded
+    expect(store.listAgentNotes(agent.id, { state: "all" })).toHaveLength(8);
+  });
+});

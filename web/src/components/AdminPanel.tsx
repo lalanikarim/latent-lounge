@@ -66,6 +66,7 @@ function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => vo
             <th className="pb-2">Name</th>
             <th className="pb-2">Model</th>
             <th className="pb-2">Endpoint</th>
+            <th className="pb-2">Tools</th>
             <th className="pb-2">State</th>
             <th className="pb-2"></th>
           </tr>
@@ -76,6 +77,7 @@ function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => vo
               <td className="py-2 font-medium">{agent.displayName}</td>
               <td className="py-2 font-mono text-xs text-muted">{agent.config?.modelId ?? "—"}</td>
               <td className="py-2 font-mono text-xs text-muted">{shortUrl(agent.config?.baseUrl)}</td>
+              <td className="py-2 text-xs text-muted">{(agent.config?.toolPolicy ?? []).join(", ") || "—"}</td>
               <td className="py-2">
                 <span className={agent.enabled ? "text-guest" : "text-muted"}>{agent.enabled ? "enabled" : "disabled"}</span>
               </td>
@@ -182,6 +184,19 @@ function AgentForm({ draft, onCancel, onSaved }: { draft: NewAgentInput; onCance
         <Field label="API key env var">
           <input className={inputClass} placeholder="UNSLOTH_API_KEY" value={value.apiKeyRef ?? ""} onChange={(event) => setValue({ ...value, apiKeyRef: event.target.value || null })} />
         </Field>
+        <Field label="Tools">
+          <label className="flex items-center gap-2 py-1.5 text-sm">
+            <input
+              type="checkbox"
+              className="size-4 accent-[var(--color-accent)]"
+              checked={(value.toolPolicy ?? []).includes("remember")}
+              onChange={(event) => setValue({ ...value, toolPolicy: event.target.checked ? ["remember"] : [] })}
+            />
+            <span>
+              remember <span className="text-muted">— writes its own long-term notes</span>
+            </span>
+          </label>
+        </Field>
         <Field label="Persona" wide>
           <textarea rows={3} className={inputClass} value={value.persona} onChange={(event) => setValue({ ...value, persona: event.target.value })} />
         </Field>
@@ -205,13 +220,14 @@ function MemoryTab({ agents }: { agents: Agent[] }): JSX.Element {
   const { api } = useSession();
   const [selected, setSelected] = useState<string | null>(agents[0]?.participantId ?? null);
   const [view, setView] = useState<MemoryView | null>(null);
+  const [showDistilled, setShowDistilled] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (selected === null) return;
     let cancelled = false;
     api
-      .memory(selected)
+      .memory(selected, { all: showDistilled })
       .then((next) => {
         if (!cancelled) {
           setView(next);
@@ -226,7 +242,7 @@ function MemoryTab({ agents }: { agents: Agent[] }): JSX.Element {
     return () => {
       cancelled = true;
     };
-  }, [api, selected]);
+  }, [api, selected, showDistilled]);
 
   if (agents.length === 0) return <p className="p-5 text-sm text-muted">No LLM users yet.</p>;
 
@@ -255,7 +271,28 @@ function MemoryTab({ agents }: { agents: Agent[] }): JSX.Element {
               {view.memory?.content && view.memory.content !== "" ? view.memory.content : "Nothing distilled yet."}
             </pre>
 
-            <SectionTitle>Room scratchpads</SectionTitle>
+            <div className="mt-6 flex items-center gap-3">
+              <SectionTitle>Notes it chose to keep</SectionTitle>
+              <button onClick={() => setShowDistilled((current) => !current)} className="text-[11px] text-muted hover:text-ink">
+                {showDistilled ? "hide distilled" : "show distilled"}
+              </button>
+            </div>
+            {view.notes.length === 0 ? <p className="mt-2 text-xs text-muted">Nothing yet — this agent has not used its remember tool.</p> : null}
+            <ul className="mt-2 space-y-1">
+              {view.notes.map((note) => (
+                <li key={note.id} className="flex items-start gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-xs">
+                  <span className="flex-1 whitespace-pre-wrap text-ink/90">{note.note}</span>
+                  <span className="shrink-0 text-muted">
+                    {note.roomName === "" ? "—" : `in ${note.roomName}`}
+                    {note.distilledAt !== null ? " · distilled" : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+
+            <div className="mt-6">
+              <SectionTitle>Room scratchpads</SectionTitle>
+            </div>
             {view.scratchpads.length === 0 ? <p className="mt-2 text-xs text-muted">No scratchpads yet.</p> : null}
             {view.scratchpads.map((pad) => (
               <div key={pad.conversationId} className="mt-3 rounded-lg border border-line bg-surface p-3">
@@ -285,7 +322,7 @@ function MemoryTab({ agents }: { agents: Agent[] }): JSX.Element {
 }
 
 function emptyDraft(): NewAgentInput {
-  return { displayName: "", persona: "", baseUrl: "", modelId: "", apiKeyRef: null };
+  return { displayName: "", persona: "", baseUrl: "", modelId: "", apiKeyRef: null, toolPolicy: [] };
 }
 
 function toDraft(agent: Agent): NewAgentInput {
@@ -296,6 +333,7 @@ function toDraft(agent: Agent): NewAgentInput {
     baseUrl: config?.baseUrl ?? "",
     modelId: config?.modelId ?? "",
     apiKeyRef: config?.apiKeyRef ?? null,
+    toolPolicy: config?.toolPolicy ?? [],
   };
 }
 

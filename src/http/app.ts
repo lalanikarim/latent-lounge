@@ -8,6 +8,7 @@ import { z } from "zod";
 import type { Config } from "../config.ts";
 import { type ChatStore, NewAgentInput, AgentPatch, StoreError, type Message } from "../store/index.ts";
 import { discoverModels, envCredentialResolver } from "../agent/models.ts";
+import { KNOWN_MODEL_TOOLS } from "../agent/tools.ts";
 import { type MessageBus } from "./bus.ts";
 import {
   HttpError,
@@ -288,9 +289,16 @@ export function createApp(deps: AppDeps): Hono {
     });
   });
 
+  /** A tool policy naming something we do not have is a configuration mistake, not a silent no-op. */
+  const checkToolPolicy = (policy: readonly string[] | undefined): void => {
+    const unknown = (policy ?? []).filter((name) => !KNOWN_MODEL_TOOLS.includes(name as (typeof KNOWN_MODEL_TOOLS)[number]));
+    if (unknown.length > 0) throw new HttpError(422, `unknown tools in policy: ${unknown.join(", ")}`);
+  };
+
   app.post("/agents", async (c) => {
     requireAdmin(c, auth());
     const body = await parseBody(c, NewAgentInput);
+    checkToolPolicy(body.toolPolicy);
     const created = store.createAgent(body);
     return c.json(created, 201);
   });
@@ -298,6 +306,7 @@ export function createApp(deps: AppDeps): Hono {
   app.patch("/agents/:id", async (c) => {
     requireAdmin(c, auth());
     const body = await parseBody(c, AgentPatch);
+    checkToolPolicy(body.toolPolicy);
     return c.json({ agent: store.updateAgent(c.req.param("id"), body) });
   });
 
@@ -335,6 +344,9 @@ export function createApp(deps: AppDeps): Hono {
     if (!store.getAgent(agentId)) throw new HttpError(404, "no such agent");
     return c.json({
       memory: store.getMemory(agentId),
+      // What the agent chose to remember. Default view is what has not been folded into long-term
+      // memory yet; `?all=1` includes distilled notes.
+      notes: store.listAgentNotes(agentId, { state: c.req.query("all") === "1" ? "all" : "undistilled", limit: 200 }),
       // Scratchpad notes are stored as a structured document; decode it for readability and fall
       // back to raw text so nothing is hidden if the format ever changes.
       scratchpads: store.listScratchpads(agentId).map((pad) => {
