@@ -316,6 +316,17 @@ export class ChatStore {
     ).map(participantFrom);
   }
 
+  /**
+   * Membership as bare ids in a set. This is what SSE fan-out wants — resolved once per published message
+   * and shared by every connection, rather than one `isMember` query per subscriber per message (which was
+   * ~⅓ of server CPU at 200 connections; see SPIKE-HA.md §1). Hydrating participant rows per connection
+   * would defeat the point.
+   */
+  memberIds(conversationId: string): Set<string> {
+    const rows = this.stmt("SELECT participant_id FROM membership WHERE conversation_id = ?").all(conversationId) as Row[];
+    return new Set(rows.map((row) => text(row.participant_id)));
+  }
+
   // ---- messages --------------------------------------------------------------
 
   /** Append a message. The author is snapshotted; posting requires membership. */

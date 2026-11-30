@@ -7,11 +7,11 @@ import { join } from "node:path";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { Config } from "../config.ts";
-import { type ChatStore, NewAgentInput, AgentPatch, StoreError, type Message } from "../store/index.ts";
+import { type ChatStore, NewAgentInput, AgentPatch, StoreError } from "../store/index.ts";
 import { discoverModels, envCredentialResolver } from "../agent/models.ts";
 import { KNOWN_MODEL_TOOLS } from "../agent/tools.ts";
 import { generateAgentToken } from "./agent-tokens.ts";
-import { type MessageBus } from "./bus.ts";
+import { createDeliveryScope, type DeliveryContext, type MessageBus } from "./bus.ts";
 import { createRateLimiter, clientKey, type RateLimiter } from "./rate-limit.ts";
 import {
   HttpError,
@@ -810,7 +810,11 @@ export function createApp(deps: AppDeps): Hono {
     let cursor = Number.isFinite(afterParam) && afterParam >= 0 ? afterParam : store.latestMessageId();
     const heartbeatMs = deps.heartbeatMs ?? 15_000;
 
-    const canSee = (message: Message): boolean => store.isMember(who.participantId, message.conversationId);
+    // Membership is resolved once per conversation per publish and shared by every connection: asking the
+    // store per subscriber was ~⅓ of server CPU at 200 SSE streams (SPIKE-HA.md §1). The scope's lifetime
+    // is one fan-out, so it needs no invalidation — joins and leaves simply apply to the next message.
+    const canSee = (conversationId: string, delivery: DeliveryContext): boolean =>
+      delivery.memo(`members:${conversationId}`, () => store.memberIds(conversationId)).has(who.participantId);
     const encode = new TextEncoder();
     // How far a stream's queue may back up before the connection is dropped rather than buffered.
     // Chosen well above ordinary burst delivery (a reconnect costs the client a round trip) and far
@@ -840,18 +844,20 @@ export function createApp(deps: AppDeps): Hono {
 
         send("hello", { cursor });
 
-        // Catch up on whatever happened between the client's cursor and now.
+        // Catch up on whatever happened between the client's cursor and now. Its own delivery scope, for
+        // the same reason: a reconnect over a busy log touches many messages in few conversations.
+        const catchUp = createDeliveryScope();
         for (const message of store.listMessagesSince(cursor)) {
           cursor = message.id;
-          if (canSee(message)) send("message", message);
+          if (canSee(message.conversationId, catchUp)) send("message", message);
         }
 
         // Moderation changes are for the people in that conversation, and nobody else: a removal should
         // not announce itself server-wide.
-        const unsubscribeConversationEvents = bus.subscribeConversationEvents((event) => {
+        const unsubscribeConversationEvents = bus.subscribeConversationEvents((event, delivery) => {
           // Membership-scoped, except for the announcement that a room exists — there are no members
           // to filter by yet, and joining is open to anyone who can see the browser.
-          if (event.type !== "room_created" && !store.isMember(who.participantId, event.conversationId)) return;
+          if (event.type !== "room_created" && !canSee(event.conversationId, delivery)) return;
           send("conversation", event);
         });
 
@@ -862,10 +868,10 @@ export function createApp(deps: AppDeps): Hono {
             })
           : undefined;
 
-        const unsubscribe = bus.subscribe((message) => {
+        const unsubscribe = bus.subscribe((message, delivery) => {
           if (message.id <= cursor) return; // already covered by the catch-up read
           cursor = message.id;
-          if (canSee(message)) send("message", message);
+          if (canSee(message.conversationId, delivery)) send("message", message);
         });
         const heartbeat = setInterval(() => {
           if (closed) return;

@@ -50,6 +50,75 @@ const json = { "content-type": "application/json" };
 const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
 
 /** Collect SSE events until `count` messages arrive (or timeout). */
+/**
+ * An SSE reader that stays open across several reads, so one connection can be observed while the world
+ * changes underneath it. `readEvents` closes when it has what it asked for, which makes change-over-time
+ * assertions impossible.
+ */
+function openStream(response: Response): {
+  next: (timeoutMs?: number) => Promise<{ id: number; body: string } | null>;
+  close: () => void;
+} {
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const wakers = new Set<() => void>();
+  let closed = false;
+
+  // A background pump, deliberately: a read() abandoned by a timeout stays pending on the reader and
+  // quietly eats the next chunk, so racing individual reads loses messages. The pump keeps exactly one
+  // read outstanding and appends whatever arrives to the shared buffer.
+  void (async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || closed) return;
+      buffer += decoder.decode(value, { stream: true });
+      for (const wake of wakers) wake();
+    }
+  })();
+
+  const takeMessage = (): { id: number; body: string } | null => {
+    const boundary = buffer.indexOf("\n\n");
+    if (boundary === -1) return null;
+    const frame = buffer.slice(0, boundary);
+    buffer = buffer.slice(boundary + 2);
+    const eventLine = frame.split("\n").find((line) => line.startsWith("event: "))?.trim();
+    const dataLine = frame.split("\n").find((line) => line.startsWith("data: "));
+    // Heartbeats and non-message frames are skipped, not returned.
+    return eventLine === "event: message" && dataLine
+      ? (JSON.parse(dataLine.slice(6)) as { id: number; body: string })
+      : takeMessage();
+  };
+
+  return {
+    async next(timeoutMs = 400) {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const ready = takeMessage();
+        if (ready) return ready;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0 || closed) return null;
+        await new Promise<void>((resolve) => {
+          const wake = (): void => {
+            wakers.delete(wake);
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            wakers.delete(wake);
+            resolve();
+          }, remaining);
+          wakers.add(wake);
+        });
+      }
+    },
+    close() {
+      closed = true;
+      void reader.cancel().catch(() => undefined);
+    },
+  };
+}
+
 async function readEvents(response: Response, count: number, timeoutMs = 2000): Promise<unknown[]> {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("no stream body");
@@ -426,6 +495,52 @@ describe("SSE stream", () => {
 
     const events = await readEvents(stream, 1, 400);
     expect(events).toEqual([]);
+  });
+
+  it("applies a membership change to the next message, without a reconnect", async () => {
+    // Guards the per-publish membership cache in SSE fan-out: it is shared across subscribers for one
+    // message and must never outlive it, or leaving a room would keep leaking that room's messages.
+    const owner = await harness.guest("Owner");
+    const joiner = await harness.guest("Joiner");
+    const { room } = (await (
+      await harness.app.request("/rooms", { method: "POST", headers: { ...json, ...bearer(owner) }, body: JSON.stringify({ name: "revolving" }) })
+    ).json()) as { room: { id: string } };
+    const joinerSession = (await (await harness.app.request("/session", { headers: bearer(joiner) })).json()) as {
+      participant: { id: string };
+    };
+    const joinerId = joinerSession.participant.id;
+
+    const post = (body: string) =>
+      harness.app.request("/messages", {
+        method: "POST",
+        headers: { ...json, ...bearer(owner) },
+        body: JSON.stringify({ conversationId: room.id, body }),
+      });
+    const addOrRemove = (method: "POST" | "DELETE") =>
+      harness.app.request(`/rooms/${room.id}/members`, {
+        method,
+        headers: { ...json, ...bearer(harness.adminToken) },
+        body: JSON.stringify({ participantId: joinerId }),
+      });
+
+    const feed = openStream(
+      await harness.app.request("/stream?after=0", { headers: bearer(joiner) }),
+    );
+    try {
+      await post("before you joined");
+      expect(await feed.next(300)).toBeNull();
+
+      await addOrRemove("POST");
+      await post("after you joined");
+      expect((await feed.next(1000))?.body).toBe("after you joined");
+
+      // And the other way round: leaving stops delivery on this same connection.
+      await addOrRemove("DELETE");
+      await post("after you left");
+      expect(await feed.next(300)).toBeNull();
+    } finally {
+      feed.close();
+    }
   });
 });
 

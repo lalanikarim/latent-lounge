@@ -284,8 +284,9 @@ correctly.
 
 - Single process, single writer. No HA, no Postgres backend yet; scale by running isolated servers.
   Measured ceilings and the reasoning behind that choice are in `SPIKE-HA.md`; in short, ~4k messages/s
-  of writes (far above this deployment) but live delivery costs work per subscriber per message, so a
-  few hundred concurrent SSE clients is the practical limit — and running a second process against the
+  of writes (far above this deployment), while live delivery costs per-subscriber work measured out to 200
+  concurrent SSE clients (~1,000 msg/s of writes at 150 subscribers after the fan-out fixes; beyond that is
+  unmeasured, not proven fine) — and running a second process against the
   same `DATA_DIR` does **not** give HA: reads share the log, but live events never cross processes, each
   process keeps its own rate limits, and pending agent turns are not picked up by another process.
 - Slow SSE consumers are disconnected rather than buffered (512 unread events). Expect occasional

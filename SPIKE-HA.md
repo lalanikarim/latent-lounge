@@ -45,7 +45,8 @@ deployment.
 
 SSE delivery cost scales with subscribers, and it is work done *inside the publish path*:
 
-One sweep, same server and writer count (12 writers × 400 messages), after the statement-cache work below:
+Baseline sweep, same server and writer count (12 writers × 400 messages), with the statement cache already
+in place:
 
 | Concurrent SSE subscribers | Write throughput | p99 write latency | Events delivered |
 | --- | --- | --- | --- |
@@ -57,7 +58,24 @@ Subscribers cost roughly a halving of write throughput each time they triple. No
 event was delivered — but writers pay for readers, which is the wrong coupling: chat posts should not care
 how many people are watching.
 
-Two causes, both fixable and one now fixed:
+**Fixing the membership lookup moved this the most** (`fix/sse-fanout-membership-scope`). Fan-out now asks
+"who is in this conversation?" once per published message and hands the same set to every connection, via a
+delivery scope whose lifetime is one synchronous publish — so it needs no invalidation, and a join or leave
+simply applies to the next message. Measured on the instruments:
+
+| Measurement | Before | After |
+| --- | --- | --- |
+| `isMember()` calls per published message (200 subscribers) | 201 | **1** |
+| In-process fan-out, 200 subscribers × 400 messages | ~615 msg/s | **~1,215 msg/s (+98%)** |
+| HTTP sweep, 50 subscribers | 1,645 msg/s, p99 16 ms | 1,889 msg/s, p99 13 ms (+15%) |
+| HTTP sweep, 150 subscribers | 833 msg/s, p99 26 ms | 1,046 msg/s, p99 19 ms (+26%) |
+
+Note the gap between the in-process and HTTP numbers. Removing the query work nearly doubled delivery when
+nothing else was in the way; over HTTP it bought 15–26%, because what remains is per-subscriber encoding
+and socket writing. Anyone quoting one number without saying which layer it was measured at is selling
+something.
+
+Two causes were behind the original cost:
 
 1. **Membership was checked per subscriber per message.** Instrumenting the store showed exactly `N+1`
    `isMember()` calls per published message (200 subscribers → 201 calls). A CPU profile of a
@@ -161,7 +179,7 @@ later is not in sight. Instead:
 | ~~P0~~ | ~~Persist the reply claim at accept time~~ | Accepted messages vanished on crash; broke a documented guarantee | **Landed** in `fix/accept-time-reply-claims` — 4 of 4 triggers now survive a mid-queue `SIGKILL`, with tests that fail against the old behaviour |
 | ~~P1~~ | ~~Bound SSE queueing per subscriber~~ | One client could grow server memory without limit | **Landed** — stream closes past 512 unread events, 2 tests |
 | ~~P1~~ | ~~Fix the WAL startup race~~ | Second process died at boot with an opaque error | **Landed** — `busy_timeout` first plus bounded retry; simultaneous boot now 2/2 in 3 runs (was 1/2) |
-| **P2** | Resolve membership once per published message | ~⅓ of fan-out CPU, our first scaling limit | Small — one set per publish, shared across subscribers |
+| ~~P2~~ | ~~Resolve membership once per published message~~ | ~⅓ of fan-out CPU, our first scaling limit | **Landed** in `fix/sse-fanout-membership-scope` — 201 → 1 query per message, +98% delivery in-process, +26% end-to-end at 150 subscribers |
 | done | Prepared-statement cache | +40% fan-out, +28% concurrent writes | Landed in this phase |
 
 **Revisit Postgres/HA when any of these is true**, all of which are observable rather than speculative:
