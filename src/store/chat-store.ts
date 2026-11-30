@@ -3,6 +3,7 @@
 import type { StoreDatabase } from "./db.ts";
 import {
   AgentConfig,
+  AgentNote,
   MemoryDocument,
   Message,
   Participant,
@@ -463,6 +464,12 @@ export class ChatStore {
     return row ? Number(row.durable_id) : null;
   }
 
+  /** Which agent owns a durable conversation, when one is registered. */
+  agentIdForDurableConversation(durableId: number): string | null {
+    const row = this.db.prepare("SELECT agent_id FROM agent_conversations WHERE durable_id = ?").get(durableId) as Row | undefined;
+    return row ? text(row.agent_id) : null;
+  }
+
   /** Record the durable conversation created for an agent. */
   setAgentConversation(agentId: string, durableId: number): void {
     this.db
@@ -604,4 +611,77 @@ export class ChatStore {
     if (!saved) throw new StoreError("internal", "memory write did not persist");
     return saved;
   }
+
+  // ---- deliberate notes (the agent's `remember` tool) ----------------------------------------
+
+  /** Persist one note the agent chose to keep, with the room it was written in. */
+  addAgentNote(input: {
+    agentId: string;
+    note: string;
+    roomId?: string | null;
+    roomName?: string;
+    triggerMessage?: number | null;
+  }): AgentNote {
+    const body = input.note.trim();
+    if (body === "") throw new StoreError("note text is required", "invalid");
+    const timestamp = nowIso();
+    const result = this.db
+      .prepare(
+        `INSERT INTO agent_notes (agent_id, note, room_id, room_name, trigger_message, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(input.agentId, body, input.roomId ?? null, input.roomName ?? "", input.triggerMessage ?? null, timestamp);
+    const row = this.db.prepare("SELECT * FROM agent_notes WHERE id = ?").get(result.lastInsertRowid) as Row;
+    return toNote(row);
+  }
+
+  /**
+   * Notes for an agent, oldest first so they read as a timeline. Defaults to the undistilled ones —
+   * what is still waiting to be folded into long-term memory — and to the most recent `limit`.
+   */
+  listAgentNotes(agentId: string, options: { limit?: number; state?: "undistilled" | "all" } = {}): AgentNote[] {
+    const where = options.state === "all" ? "" : "AND distilled_at IS NULL";
+    const limit = options.limit ?? 50;
+    const rows = this.db
+      .prepare(`SELECT * FROM agent_notes WHERE agent_id = ? ${where} ORDER BY id DESC LIMIT ?`)
+      .all(agentId, limit) as Row[];
+    return rows.reverse().map(toNote);
+  }
+
+  /**
+   * The same note is never stored twice: a tool call replayed after a crash must not duplicate a
+   * memory. Compares trimmed text against the agent's most recent notes, distilled or not.
+   */
+  findRecentAgentNote(agentId: string, note: string, within = 50): AgentNote | null {
+    const wanted = note.trim().toLowerCase();
+    if (wanted === "") return null;
+    const rows = this.db
+      .prepare("SELECT * FROM agent_notes WHERE agent_id = ? ORDER BY id DESC LIMIT ?")
+      .all(agentId, within) as Row[];
+    const match = rows.map(toNote).find((candidate) => candidate.note.toLowerCase() === wanted);
+    return match ?? null;
+  }
+
+  /** Stamp notes as absorbed into long-term memory. Returns how many were stamped. */
+  markAgentNotesDistilled(ids: readonly number[], at: string = nowIso()): number {
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => "?").join(", ");
+    const result = this.db
+      .prepare(`UPDATE agent_notes SET distilled_at = ? WHERE distilled_at IS NULL AND id IN (${placeholders})`)
+      .run(at, ...ids);
+    return Number(result.changes);
+  }
+}
+
+function toNote(row: Row): AgentNote {
+  return AgentNote.parse({
+    id: Number(row.id),
+    agentId: text(row.agent_id),
+    note: text(row.note),
+    roomId: strOrNull(row.room_id),
+    roomName: text(row.room_name),
+    triggerMessage: numOrNull(row.trigger_message),
+    createdAt: text(row.created_at),
+    distilledAt: strOrNull(row.distilled_at),
+  });
 }

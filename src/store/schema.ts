@@ -135,6 +135,27 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 3,
+    sql: `
+      -- Deliberate notes: what an agent asked itself to keep (SPEC §5). Unlike scratchpad entries,
+      -- which are automatic and roll into summaries by age, these are chosen by the agent and stay in
+      -- context until they have been folded into long-term memory — each keeps the room it was
+      -- written in, so provenance survives the fold. Mutable by design: distilled_at is stamped
+      -- when long-term memory absorbs the note.
+      CREATE TABLE agent_notes (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id        TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+        note            TEXT NOT NULL,
+        room_id         TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+        room_name       TEXT NOT NULL DEFAULT '',
+        trigger_message INTEGER,
+        created_at      TEXT NOT NULL,
+        distilled_at    TEXT
+      );
+      CREATE INDEX agent_notes_by_agent ON agent_notes (agent_id, distilled_at, id);
+    `,
+  },
 ];
 
 /** Apply pending migrations inside transactions and record their version. */
