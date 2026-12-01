@@ -269,4 +269,6 @@ sentence rather than relitigating the same refusal every turn.
 
 ## License
 
-MIT
+[MIT](LICENSE) © 2026 Karim Lalani — use it, change it, redistribute it, sell copies of it. The only
+condition is that the copyright and permission notice travel with substantial copies of the software, which is
+what [`LICENSE`](LICENSE) grants in full. SPDX identifier: `MIT`.
