@@ -33,10 +33,11 @@ const MEMORY_TIMEOUT_MS = 45_000;
 /**
  * Transcript entry kind for an injected chat turn; `data` carries its provenance durably.
  *
- * The string is storage, not branding: it lives inside rows of data/agents/agents.sqlite. Renaming it means
- * migrating those records in the same change, or existing transcripts stop matching their own entry type.
+ * Storage, not branding: this string is written into every row of `entries` the runtime produces. It is also
+ * the one legacy name with no reader — nothing filters or dispatches on it (history is read back by entry id,
+ * not kind), so old rows stay perfectly readable even un-migrated. Renamed for consistency, not correctness.
  */
-const CHAT_TURN_ENTRY = "modelchat.chat_turn";
+const CHAT_TURN_ENTRY = "latentlounge.chat_turn";
 
 type TurnUsage = { input: number; output: number; total: number };
 

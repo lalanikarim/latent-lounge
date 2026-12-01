@@ -100,7 +100,7 @@ describe("model catalog", () => {
     const provider = providerIdFor(mock.baseUrl, null);
     const ids = models.getModels().filter((m) => m.provider === provider).map((m) => m.id);
     expect(ids.sort()).toEqual(["other-model", "test-model"]);
-    expect(models.getModels().filter((m) => m.provider.startsWith("mc_"))).toHaveLength(2);
+    expect(models.getModels().filter((m) => m.provider.startsWith("ll_"))).toHaveLength(2);
   });
 
   it("discovers models from any OpenAI-compatible endpoint", async () => {

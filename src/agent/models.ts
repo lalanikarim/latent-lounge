@@ -6,18 +6,19 @@ import { getApiProvider } from "@earendil-works/pi-ai/compat";
 import type { AgentConfig } from "../store/index.ts";
 
 /** A model id may contain `/`; provider ids we mint are safe for that. */
-export const PROVIDER_PREFIX = "mc";
+export const PROVIDER_PREFIX = "ll";
 
 /**
  * pi-ai requires a non-empty key; keyless local servers accept any placeholder.
  *
- * `PROVIDER_PREFIX` below is storage: provider ids are `<prefix>_<hash of baseUrl|apiKeyRef>` and land in the
- * durable `pi.provider` documents, so renaming it re-keys identities that existing agent snapshots reference.
- * The placeholder and auth-source strings are not stored by this deployment (they only apply to keyless
- * endpoints, and all current agents have real keys), but they name the same thing pi-ai reports back, so they
- * were left consistent with the prefix rather than half-renamed.
+ * `PROVIDER_PREFIX` is storage, not cosmetics: ids are `<prefix>_<hash of baseUrl|apiKeyRef>` and appear in
+ * durable agent snapshots and in every assistant entry's model block — including as part of pi-ai's
+ * `provider/modelId` registry keys. Changing it re-keys all of that, which is what the prefix used to be `mc`
+ * until `scripts/migrate-legacy-names.mjs` rewrote existing rows alongside this change. A deployment older
+ * than that script must run it before starting this build, or old snapshots will cite provider ids nothing
+ * registers.
  */
-export const LOCAL_PLACEHOLDER_KEY = "modelchat-local";
+export const LOCAL_PLACEHOLDER_KEY = "latentlounge-local";
 
 const DEFAULT_CONTEXT_WINDOW = 128_000;
 const DEFAULT_MAX_TOKENS = 8_192;
@@ -79,8 +80,8 @@ export function buildModelCatalog(agents: readonly AgentConfig[], resolveCredent
           apiKey: {
             name: `API key for ${entry.baseUrl}`,
             // pi-ai's auth contract expects promises; nothing asynchronous to do here.
-            check: () => Promise.resolve({ type: "api_key" as const, source: "modelchat" }),
-            resolve: () => Promise.resolve({ auth: { apiKey }, source: "modelchat" }),
+            check: () => Promise.resolve({ type: "api_key" as const, source: "latentlounge" }),
+            resolve: () => Promise.resolve({ auth: { apiKey }, source: "latentlounge" }),
           },
         },
         models: [...entry.modelIds].map((modelId) => ({
