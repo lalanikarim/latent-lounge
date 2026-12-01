@@ -251,7 +251,8 @@ export type AgentTokenRecord = z.infer<typeof AgentTokenRecord>;
  */
 export const ToolCallRecord = z.object({
   id: z.number().int(),
-  /** Durable tool task id — the handle a decision is delivered to. */
+  /** Durable tool task id — the handle a decision is delivered to. Attempts the harness refused never became
+   *  tasks, so those rows carry a derived `refusal:<agent>:<trigger>:<tool>:<n>` id instead. */
   taskId: z.string(),
   agentId: z.string(),
   conversationId: z.string().nullable(),

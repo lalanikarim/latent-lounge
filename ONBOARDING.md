@@ -171,7 +171,9 @@ Learning these saves you from reverse-engineering intent out of code:
     not asked to (a DM to another account-holder, or a room it already belongs to). It is its own extension and its
     own policy name, guests cannot be messaged privately through it, self-started messages are depth 0 and counted
     per agent per hour, and the tool declares `replay: "unsafe"` because a message posted twice is not a thing that
-    can be deduplicated later. Replying to a person goes through none of this.
+    can be deduplicated later. Replying to a person goes through none of this. Reaching for a tool that was *never*
+    granted is audited as well — from a generation hook that reads the transcript, since hooks only run for selected
+    tools and would otherwise watch nothing at all.
 
 ## Running the checks
 

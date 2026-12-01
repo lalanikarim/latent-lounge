@@ -25,7 +25,7 @@ export const APPROVAL_SIGNAL = defineSignal({
 });
 
 /** Arguments are stored for the approver's eyes; a pathological payload must not grow the audit log. */
-const MAX_ARGUMENTS_STORED = 4_000;
+export const MAX_ARGUMENTS_STORED = 4_000;
 
 /** Stable digest of what was offered: same call, same hash, even if key order differs. */
 export function hashToolArguments(value: unknown): string {
