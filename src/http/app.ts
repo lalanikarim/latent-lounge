@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { Config } from "../config.ts";
-import { type ChatStore, NewAgentInput, AgentPatch, StoreError } from "../store/index.ts";
+import { type ChatStore, type Message, NewAgentInput, AgentPatch, StoreError } from "../store/index.ts";
+import { conversationMarkdown, exportFileName, EXPORT_MESSAGE_CEILING } from "./export.ts";
 import { discoverModels, envCredentialResolver } from "../agent/models.ts";
 import { KNOWN_MODEL_TOOLS } from "../agent/tools.ts";
 import { generateAgentToken } from "./agent-tokens.ts";
@@ -499,6 +500,48 @@ export function createApp(deps: AppDeps): Hono {
     const after = queryInt(c.req.query("after"), "after", { fallback: 0, max: Number.MAX_SAFE_INTEGER });
     const limit = queryInt(c.req.query("limit"), "limit", { fallback: 100, min: 1, max: 500 });
     return c.json({ messages: store.listMessages(id, { after, limit }) });
+  });
+
+  /**
+   * Markdown transcript of one conversation, for keeping or sharing outside this server.
+   *
+   * Gated exactly like a message read (membership), because an export is the same information with a
+   * longer shelf life. Removed messages appear as tombstones, never their originals — see export.ts.
+   */
+  app.get("/conversations/:id/export.md", (c) => {
+    const who = principal(c);
+    const id = c.req.param("id");
+    const conversation = store.getConversation(id);
+    if (!conversation) throw new HttpError(404, "no such conversation");
+    if (!store.isMember(who.participantId, id)) throw new HttpError(403, "not a member");
+
+    // Walk the paged read rather than adding an unbounded store query: 500 hydrated rows at a time,
+    // hard-stopped so one huge transcript cannot pin memory for the whole process.
+    const messages: Message[] = [];
+    for (;;) {
+      const after = messages.length === 0 ? 0 : (messages[messages.length - 1]?.id ?? 0);
+      const page = store.listMessages(id, { after, limit: 500 });
+      if (page.length === 0) break;
+      messages.push(...page);
+      if (page.length < 500 || messages.length >= EXPORT_MESSAGE_CEILING) break;
+    }
+
+    const members = store.membersOf(id);
+    const peer = conversation.kind === "room" ? null : members.find((member) => member.id !== who.participantId) ?? null;
+    const title = conversation.kind === "room" ? conversation.name ?? "room" : peer?.displayName ?? "direct message";
+    const markdown = conversationMarkdown(
+      { conversation, title, participants: members.map((member) => ({ displayName: member.displayName, kind: member.kind })) },
+      messages,
+      { exportedBy: store.getParticipant(who.participantId)?.displayName },
+    );
+
+    return new Response(markdown, {
+      headers: {
+        "content-type": "text/markdown; charset=utf-8",
+        "content-disposition": `attachment; filename="${exportFileName(title, id)}"`,
+        "cache-control": "no-store",
+      },
+    });
   });
 
   app.post("/messages", async (c) => {

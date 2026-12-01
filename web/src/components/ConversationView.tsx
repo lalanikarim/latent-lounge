@@ -41,6 +41,8 @@ export function ConversationView({
   const [mutedIds, setMutedIds] = useState<Set<string>>(new Set());
   const [showModeration, setShowModeration] = useState(false);
   const [showInvite, setShowInvite] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   /** Bumped whenever the roster may have moved (panel opened, mute, invite), so neither view is stale. */
   const [rosterTick, setRosterTick] = useState(0);
 
@@ -89,6 +91,33 @@ export function ConversationView({
     };
   }, [api, conversation, canModerate, rosterTick]);
 
+  /**
+   * Fetch the transcript and hand it to the browser as a file. Rendering happens server-side (one
+   * renderer for downloads, curl, and any future CLI), so this only moves bytes and names the file.
+   */
+  const downloadTranscript = useCallback(async () => {
+    if (conversation === undefined || exporting) return;
+    setExporting(true);
+    setExportError(null);
+    try {
+      const { markdown, filename } = await api.exportMarkdown(conversation.id);
+      if (typeof URL.createObjectURL !== "function") return; // non-browser test environment
+      const name = filename ?? `${conversation.title.replace(/[^\w-]+/g, "-")}.md`;
+      const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = name;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    } catch (cause) {
+      setExportError(cause instanceof Error ? cause.message : "export failed");
+    } finally {
+      setExporting(false);
+    }
+  }, [api, conversation, exporting]);
+
   const rename = useCallback(() => {
     if (conversation === undefined || onRename === undefined) return;
     const name = window.prompt("Room name", conversation.title);
@@ -135,6 +164,17 @@ export function ConversationView({
           ) : (
             <span className="text-[11px] text-muted">{conversation.kind === "room" ? "no members yet" : ""}</span>
           )}
+
+          <button
+            type="button"
+            onClick={() => void downloadTranscript()}
+            disabled={exporting}
+            className="rounded border border-line px-1.5 py-0.5 text-[10px] text-muted hover:border-accent hover:text-accent disabled:opacity-50"
+            title="Download this conversation as Markdown"
+          >
+            {exporting ? "exporting…" : "export"}
+          </button>
+          {exportError ? <span className="text-[10px] text-danger">{exportError}</span> : null}
 
           {canManageAgents && conversation.kind === "room" ? (
             <button
