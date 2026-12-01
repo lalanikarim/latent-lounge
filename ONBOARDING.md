@@ -155,6 +155,12 @@ Learning these saves you from reverse-engineering intent out of code:
    and never derived on read, so promoting someone cannot retroactively instruct agents through things they
    said before. There is no other privileged instruction path: chat content stays data by construction.
 
+10. **People reach agents; agents have to address each other.** A person's message starts a turn for every
+    enabled, unpaused agent in the conversation. An agent-authored message wakes another only when it names
+    them or answers them, and never past `AGENTS_MAX_REPLY_CHAIN` hops from the last human message — depth is
+    stored per message (`messages.provenance_depth`). Without this, N agents in one room is a conversation with
+    no author and no stopping condition.
+
 ## Running the checks
 
 ```bash
@@ -255,6 +261,7 @@ one. Read the row that matches your task.
 | `agent/runtime.ts` | Claims opened at accept time; impossible turns settle as "no reply" | Queued-but-unstarted triggers vanished on crash. Settling impossible ones stops recovery retrying them every boot forever |
 | `agent/approvals.ts` | `normalizeToolArguments()` handles string **and** object argument shapes | String arguments were treated as empty, so every gated call looked like it was asking for nothing |
 | `agent/fetch.ts` | Address validation inside the transport's `lookup` | DNS rebinding: check the resolved answer, not the hostname you asked about. Link-local and cloud metadata stay closed even with the dev flag |
+| `agent/runtime.ts` | wake filter runs in `handle()`, before any claim is opened | Skipping an agent must look identical to never having been asked: no claim, no turn, no debt. Doing it in the participation prompt instead would still spend a model call and a ledger row per message — which is the runaway cost being prevented |
 | `http/app.ts` | operator authority requires `via === "admin-token"`, not just `isAdmin` | Signing is the intent signal, and it is the only thing that puts text outside `<untrusted>`. Posting as operator also authors as the admin participant, so the route joins them rather than special-casing membership |
 | `agent/runtime.ts` | `<operator_directive>` swaps the wrapper, never the escaping | Trusting an author does not let them close their own tag and open a second region. Body escaping still kills `<`; only one real region per turn, asserted |
 | prompt building | `<untrusted>` region + `escapePromptText`/`escapePromptAttribute` | Delimiters with nonces were guessable; escaping survives. `decodeEntities` re-escapes `<`/`>` for the same reason |

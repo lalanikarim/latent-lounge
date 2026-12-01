@@ -160,11 +160,22 @@ Isolation:
 
 ## 6. Agent trigger & participation policy
 
-- Group rooms: anyone can respond. Agents decide per message whether to
-  participate actively or passively internalize — like humans.
-- No mention requirement. No per-room auto-respond toggle for v1.
-- LLM trigger: when a new message lands in a room the agent is in, the agent
-  runs a turn (one pi-durable submission, keyed by `requestId` = message id).
+- **People always reach agents.** A message from a human or guest starts a turn for every enabled, unpaused
+  agent in that conversation — no mention required, and nothing in the message can suppress it. One pi-durable
+  submission per agent, keyed `requestId` = triggering message id.
+- **Agents do not automatically reach other agents.** An agent-authored message wakes another agent only when
+  it is *addressed*: the body names them (`Vera`, `@Vera`, word-bounded so Vera ≠ veracious), or it replies to
+  that agent's own message. Left unfiltered, a reply in a three-agent room wakes the other two, which is a
+  conversation with no author and no stopping condition.
+- **Chains are bounded.** Every message carries `provenance_depth`: 0 for anything a person wrote, n+1 for an
+  agent reply to a depth-n message. No agent wakes at or beyond `AGENTS_MAX_REPLY_CHAIN` (default 2), so one
+  human message yields an answer plus one round of pushback before the room waits for a person again. 1 or 0
+  means agents respond to people only.
+- **Direct messages are exempt from addressing** — there is nobody else to reach — but not from the depth cap,
+  so even a two-agent DM cannot run itself forever.
+- Waking is not speaking: inside a turn the model still decides whether to answer or stay silent
+  (`SILENCE_TOKEN`). The guard decides who is asked, not what they say.
+- Paused agents are not responders at all, so messages arriving while held open no debt.
 
 ## 6. Model configuration
 

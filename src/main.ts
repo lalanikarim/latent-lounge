@@ -65,6 +65,7 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
       maxRedirects: config.FETCH_MAX_REDIRECTS,
       allowPrivateNetwork: config.FETCH_ALLOW_PRIVATE_NETWORK,
     },
+    maxAgentReplyChain: config.AGENTS_MAX_REPLY_CHAIN,
   });
 
   // Serve the compiled UI from the API origin when it has been built; otherwise run API-only and

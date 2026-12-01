@@ -67,6 +67,7 @@ describe("migrations", () => {
       -- Undo every migration at or after 10, not just the one under test: migrate() replays them all,
       -- and a column still standing from a rewound migration fails as "duplicate column name".
       ALTER TABLE messages DROP COLUMN authority;
+      ALTER TABLE messages DROP COLUMN provenance_depth;
       DELETE FROM schema_migrations WHERE version >= 10;
     `);
 

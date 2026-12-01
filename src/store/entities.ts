@@ -76,6 +76,12 @@ export const Message = z.object({
    * already typed.
    */
   authority: z.enum(["participant", "operator"]).default("participant"),
+  /**
+   * Agent hops from the human message that started the thread: 0 for anything a person wrote, n+1 for an
+   * agent reply to a depth-n message. This is what lets the runtime refuse to keep a conversation alive
+   * between agents without walking history at trigger time.
+   */
+  provenanceDepth: z.number().int().nonnegative().default(0),
   createdAt: z.string(),
   /**
    * Set when a moderator removed the message. Removal is an overlay because `messages` is append-only by

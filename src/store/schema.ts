@@ -331,6 +331,16 @@ const MIGRATIONS: readonly Migration[] = [
         CHECK (authority IN ('participant', 'operator'));
     `,
   },
+  {
+    version: 13,
+    // How many agent hops this message sits from the human who started the thread: 0 for anything a person
+    // wrote, n+1 for an agent reply to a message of depth n. Stored rather than derived because answering
+    // "is this chain too deep?" at trigger time must not walk the reply ledger backwards — and because a
+    // message's provenance is a fact about its creation, not a question to re-interpret later.
+    sql: `
+      ALTER TABLE messages ADD COLUMN provenance_depth INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];
 
 /** Apply pending migrations inside transactions and record their version. */

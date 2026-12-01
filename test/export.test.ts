@@ -86,6 +86,7 @@ function sample(overrides: Partial<Message> = {}): Message {
     body: "hello **world**",
     replyTo: null,
     authority: "participant",
+    provenanceDepth: 0,
     createdAt: "2026-01-02T03:04:05.000Z",
     removal: null,
     attachments: [],
