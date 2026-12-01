@@ -277,6 +277,49 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX message_attachments_by_attachment ON message_attachments (attachment_id);
     `,
   },
+  {
+    version: 10,
+    // Widen the turn-outcome constraint for `stopped`. SQLite cannot alter a CHECK in place, so the table
+    // is rebuilt: create with the new constraint, copy, swap. Rows are preserved because this log is
+    // operational history — an agent's past turns are how you tell a stop from an outage after the fact.
+    sql: `
+      CREATE TABLE agent_turns_new (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id        TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL,
+        trigger_message INTEGER NOT NULL,
+        attempt         INTEGER NOT NULL,
+        model_id        TEXT NOT NULL DEFAULT '',
+        outcome         TEXT NOT NULL CHECK (outcome IN ('replied', 'silent', 'failed', 'stopped')),
+        duration_ms     INTEGER NOT NULL DEFAULT 0,
+        input_tokens    INTEGER NOT NULL DEFAULT 0,
+        output_tokens   INTEGER NOT NULL DEFAULT 0,
+        total_tokens    INTEGER NOT NULL DEFAULT 0,
+        created_at      TEXT NOT NULL
+      );
+      INSERT INTO agent_turns_new (
+        id, agent_id, conversation_id, trigger_message, attempt, model_id, outcome,
+        duration_ms, input_tokens, output_tokens, total_tokens, created_at
+      )
+      SELECT
+        id, agent_id, conversation_id, trigger_message, attempt, model_id, outcome,
+        duration_ms, input_tokens, output_tokens, total_tokens, created_at
+      FROM agent_turns;
+      DROP TABLE agent_turns;
+      ALTER TABLE agent_turns_new RENAME TO agent_turns;
+      CREATE INDEX agent_turns_by_agent ON agent_turns (agent_id, id);
+    `,
+  },
+  {
+    version: 11,
+    // Pause, kept separate from `enabled` on purpose. `enabled` is configuration — an agent taken out of
+    // service by an admin, expected to stay that way until someone edits it. A pause is a live state with
+    // an expected un-pause, and it has to survive a restart: a flag held only in memory would let a
+    // crash quietly resume every paused agent and release its whole backlog at once.
+    sql: `
+      ALTER TABLE agents ADD COLUMN paused_at TEXT;
+    `,
+  },
 ];
 
 /** Apply pending migrations inside transactions and record their version. */

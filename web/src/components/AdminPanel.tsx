@@ -177,9 +177,37 @@ function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => vo
   const [draft, setDraft] = useState<NewAgentInput | null>(null);
   const [keysFor, setKeysFor] = useState<Agent | null>(null);
 
+  const [busy, setBusy] = useState<string | null>(null);
+
   const toggle = async (agent: Agent): Promise<void> => {
     await api.updateAgent(agent.participantId, { enabled: !agent.enabled });
     onChanged();
+  };
+
+  /**
+   * Pause / resume / stop. Confirming only `stop`, because it is the destructive one: a pause can be
+   * undone with everything intact, a stop throws away an answer that was already being written.
+   */
+  const control = async (agent: Agent, action: "pause" | "resume" | "stop"): Promise<void> => {
+    if (
+      action === "stop" &&
+      !window.confirm(
+        `Stop ${agent.displayName}?\n\nThe answer it is writing now ends where it stands, and anything queued behind it is dropped — neither can be recovered. New messages will still get answered.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(`${agent.participantId}:${action}`);
+    try {
+      if (action === "pause") await api.pauseAgent(agent.participantId);
+      if (action === "resume") await api.resumeAgent(agent.participantId);
+      if (action === "stop") await api.stopAgent(agent.participantId);
+    } catch (cause) {
+      window.alert(cause instanceof Error ? cause.message : "that did not work");
+    } finally {
+      setBusy(null);
+      onChanged();
+    }
   };
 
   const remove = async (agent: Agent): Promise<void> => {
@@ -214,9 +242,34 @@ function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => vo
               </td>
               <td className="py-2">
                 <span className={agent.enabled ? "text-guest" : "text-muted"}>{agent.enabled ? "enabled" : "disabled"}</span>
+                {agent.paused ? (
+                  <span className="ml-2 rounded border border-warning/50 px-1 py-0.5 text-[10px] uppercase tracking-wide text-warning" title="Held by an operator; nothing new starts until it is resumed">
+                    paused
+                  </span>
+                ) : null}
               </td>
               <td className="py-2 text-right">
                 <div className="flex justify-end gap-2">
+                  <button
+                    onClick={() => void control(agent, agent.paused ? "resume" : "pause")}
+                    disabled={busy === `${agent.participantId}:${agent.paused ? "resume" : "pause"}`}
+                    className="rounded border border-line px-2 py-1 text-xs text-muted hover:text-ink disabled:opacity-50"
+                    title={
+                      agent.paused
+                        ? "Let this agent answer again. Anything it was holding when the pause landed runs now."
+                        : "Hold this agent. It starts no new turns and owes nothing for messages it skips while held. A turn already being written finishes."
+                    }
+                  >
+                    {agent.paused ? "resume" : "pause"}
+                  </button>
+                  <button
+                    onClick={() => void control(agent, "stop")}
+                    disabled={busy === `${agent.participantId}:stop`}
+                    className="rounded border border-line px-2 py-1 text-xs text-muted hover:border-danger/50 hover:text-danger disabled:opacity-50"
+                    title="End the answer being written right now, in place, and drop what is queued behind it. New messages are still answered — pause to keep it silent."
+                  >
+                    stop
+                  </button>
                   <button onClick={() => void toggle(agent)} className="rounded border border-line px-2 py-1 text-xs text-muted hover:text-ink">
                     {agent.enabled ? "disable" : "enable"}
                   </button>

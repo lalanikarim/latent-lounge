@@ -56,6 +56,17 @@ export type AppDeps = {
         deliver(taskId: string, allow: boolean, note?: string): Promise<"delivered" | "duplicate" | "invalid" | "closed" | "not_found">;
       }
     | undefined;
+  /**
+   * Operator control over a running agent. Like `approvals`, absent when the server runs without durable
+   * agents — then pausing would be bookkeeping with nothing behind it, so the routes answer 503.
+   */
+  agentControl?:
+    | {
+        pause(agentId: string): boolean;
+        resume(agentId: string): Promise<number>;
+        stop(agentId: string): Promise<{ settled: number; aborted: boolean }>;
+      }
+    | undefined;
 };
 
 /**
@@ -642,6 +653,9 @@ export function createApp(deps: AppDeps): Hono {
           participantId: agent.participantId,
           displayName: participant?.displayName ?? "?",
           enabled: agent.enabled,
+          // Worth showing without admin rights: whether someone is home. The pause *timestamp* stays in
+          // the admin-only config.
+          paused: agent.pausedAt !== null,
         };
         // Endpoint and persona details are admin-only configuration.
         return who.isAdmin ? { ...publicView, config: agent } : publicView;
@@ -674,6 +688,47 @@ export function createApp(deps: AppDeps): Hono {
     requireAdmin(c, auth());
     store.deleteAgent(c.req.param("id"));
     return c.json({ ok: true });
+  });
+
+  // ---- operator control: pause, resume, stop ---------------------------------
+
+  /** Shared validation for the three control routes: admin, a runtime to talk to, and a real agent. */
+  const controlTarget = (c: Context): { agentId: string; control: NonNullable<AppDeps["agentControl"]> } => {
+    requireAdmin(c, auth());
+    if (!deps.agentControl) throw new HttpError(503, "no agent runtime is attached to this server");
+    const agentId = c.req.param("id");
+    if (typeof agentId !== "string" || !store.getAgent(agentId)) throw new HttpError(404, "no such agent");
+    return { agentId, control: deps.agentControl };
+  };
+
+  /**
+   * Pause: no new turn starts, and messages sent meanwhile are never claimed — so unpausing does not
+   * release a backlog of stale replies. Durable across restarts. An in-flight turn finishes normally;
+   * `stop` is the one that ends it.
+   */
+  app.post("/agents/:id/pause", (c) => {
+    const { agentId, control } = controlTarget(c);
+    control.pause(agentId);
+    const agent = store.getAgent(agentId);
+    return c.json({ ok: true, paused: true, pausedAt: agent?.pausedAt ?? null });
+  });
+
+  /** Resume, re-queueing any turn that was held mid-queue when the pause landed. */
+  app.post("/agents/:id/resume", async (c) => {
+    const { agentId, control } = controlTarget(c);
+    const requeued = await control.resume(agentId);
+    return c.json({ ok: true, paused: false, requeued });
+  });
+
+  /**
+   * Stop the current chain of thought in place and drop what was queued behind it. Every reply the agent
+   * owed is settled unread, which is what keeps a restart from running it later. New messages are still
+   * answered — to keep the agent silent as well, pause it.
+   */
+  app.post("/agents/:id/stop", async (c) => {
+    const { agentId, control } = controlTarget(c);
+    const { settled, aborted } = await control.stop(agentId);
+    return c.json({ ok: true, aborted, settled });
   });
 
   // ---- agent API credentials (admin issues, agent uses) -------------------------

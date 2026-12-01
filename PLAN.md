@@ -282,6 +282,10 @@ Broken out with design sketches, exit criteria and ordering rationale in
 - **7.6** ✅ Crash-safe reply obligations — the spike's P0: reply claims are now opened when a trigger is
   accepted rather than when its turn starts, so an accepted message can no longer vanish on crash. Verified
   against the original instrument (4 of 4 triggers survive a mid-queue `SIGKILL`; was 2 of 4).
+- **7.7** ✅ Operator control — pause / resume / stop an agent. Pause is durable and claims nothing while
+  held, so releasing it never dumps a stale backlog into a room; stop aborts the live run, discards an
+  answer that was already generated, and settles owed replies so neither a queue drain nor a restart
+  resurrects them. Turns ended this way record outcome `stopped`, counted apart from `failed`.
 
 ## Cross-cutting rules
 

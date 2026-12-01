@@ -360,7 +360,8 @@ describe("agents", () => {
     const asGuest = (await (await harness.app.request("/agents", { headers: bearer(guest) })).json()) as {
       agents: Record<string, unknown>[];
     };
-    expect(asGuest.agents[0]).toEqual({ participantId: created.participant.id, displayName: "Nova", enabled: true });
+    // `paused` is deliberately public (is someone home?); the pause timestamp stays in admin config.
+    expect(asGuest.agents[0]).toEqual({ participantId: created.participant.id, displayName: "Nova", enabled: true, paused: false });
 
     const asAdmin = (await (await harness.app.request("/agents", { headers: bearer(harness.adminToken) })).json()) as {
       agents: { config: { baseUrl: string; modelId: string } }[];

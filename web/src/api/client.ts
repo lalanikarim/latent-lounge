@@ -147,6 +147,13 @@ export function createApiClient(options: ClientOptions = {}) {
       request<{ participant: Participant; agent: unknown }>("/agents", { method: "POST", body: JSON.stringify(input), admin: true }),
     updateAgent: (id: string, patch: Partial<AgentConfig>) => request<{ agent: unknown }>(`/agents/${id}`, { method: "PATCH", body: JSON.stringify(patch), admin: true }),
     deleteAgent: (id: string) => request<{ ok: boolean }>(`/agents/${id}`, { method: "DELETE", admin: true }),
+    /** Hold an agent: no new turns start, and nothing is owed for what it skips while held. */
+    pauseAgent: (id: string) => request<{ ok: boolean; pausedAt: string | null }>(`/agents/${id}/pause`, { method: "POST", admin: true }),
+    /** Lift a pause; `requeued` counts turns already queued when the pause landed. */
+    resumeAgent: (id: string) => request<{ ok: boolean; requeued: number }>(`/agents/${id}/resume`, { method: "POST", admin: true }),
+    /** End the answer being written right now, and drop whatever is queued behind it. */
+    stopAgent: (id: string) =>
+      request<{ ok: boolean; aborted: boolean; settled: number }>(`/agents/${id}/stop`, { method: "POST", admin: true }),
     listAgentTokens: (agentId: string, options: { all?: boolean } = {}) =>
       request<{ tokens: AgentTokenRecord[] }>(`/agents/${agentId}/tokens${options.all ? "?all=1" : ""}`, { admin: true }),
     issueAgentToken: (agentId: string, label: string) =>

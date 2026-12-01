@@ -99,6 +99,12 @@ export const AgentConfig = z.object({
    */
   fetchAllowlist: z.array(z.string()),
   enabled: z.boolean(),
+  /**
+   * When this agent was paused, or null while it is running. Set by an operator, durable across
+   * restarts, and distinct from `enabled`: a paused agent is expected to be resumed, a disabled one is
+   * retired configuration. While set, no new turn starts for it.
+   */
+  pausedAt: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -173,7 +179,7 @@ export const AgentTurn = z.object({
   triggerMessage: z.number().int(),
   attempt: z.number().int(),
   modelId: z.string(),
-  outcome: z.enum(["replied", "silent", "failed"]),
+  outcome: z.enum(["replied", "silent", "failed", "stopped"]),
   durationMs: z.number().int(),
   inputTokens: z.number().int(),
   outputTokens: z.number().int(),
@@ -202,6 +208,8 @@ export type AgentUsage = {
   replied: number;
   silent: number;
   failed: number;
+  /** Turns an operator ended with `stop`. Counted, not hidden inside `failed`: the two need different fixes. */
+  stopped: number;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;

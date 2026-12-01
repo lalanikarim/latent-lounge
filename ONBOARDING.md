@@ -241,6 +241,7 @@ one. Read the row that matches your task.
 | Area | The thing | Why it's there |
 | --- | --- | --- |
 | `package.json` | `start`/`dev` pass `--env-file-if-exists=.env` | Nothing used to read `.env`, so following the setup instructions produced a server with no admin surface and sessions that died on restart — silently. Real env vars still win |
+| `agent/runtime.ts` | A queued turn re-reads its claim before it starts | The ledger is the only answer to "is this still owed?". A stop settles claims, so re-reading is what reaches work already enqueued — and what keeps a settled turn from coming back after a restart |
 | `store/db.ts` | `PRAGMA busy_timeout` **before** `journal_mode = WAL` | WAL needs an exclusive lock; with no timeout yet, a second process booting on the same `DATA_DIR` died at startup (verified by script, not yet a test) |
 | `store/chat-store.ts` | `clampLimit()` on every paginated read | A negative SQLite `LIMIT` means *no limit*, not *none* — unbounded reads were one bad query param away |
 | `http/app.ts` | SSE streams close past 512 unread events | Unbounded queueing let one stalled client grow server memory forever. Reconnect replays from cursor, so dropping costs latency, not messages |

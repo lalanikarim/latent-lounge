@@ -128,6 +128,7 @@ function agentFrom(row: Row): AgentConfig {
     toolPolicy: JSON.parse(strOrNull(row.tool_policy) ?? "[]") as string[],
     fetchAllowlist: JSON.parse(strOrNull(row.fetch_allowlist) ?? "[]") as string[],
     enabled: bool(row.enabled),
+    pausedAt: strOrNull(row.paused_at),
     createdAt: text(row.created_at),
     updatedAt: text(row.updated_at),
   });
@@ -767,9 +768,11 @@ export class ChatStore {
   respondersFor(conversationId: string, excludeParticipantId: string): AgentConfig[] {
     return (
       this.stmt(
+          // A paused agent is not a responder: filtering here means no reply claim is opened for a message
+          // it will never see, so pausing leaves no debt that resumes as a flood of stale replies.
           `SELECT a.* FROM agents a
            JOIN membership m ON m.participant_id = a.participant_id
-           WHERE m.conversation_id = ? AND a.participant_id <> ? AND a.enabled = 1
+           WHERE m.conversation_id = ? AND a.participant_id <> ? AND a.enabled = 1 AND a.paused_at IS NULL
            ORDER BY a.created_at, a.participant_id`,
         )
         .all(conversationId, excludeParticipantId) as Row[]
@@ -812,6 +815,53 @@ export class ChatStore {
   completeAgentReply(agentId: string, triggerMessage: number, replyMessage: number): void {
     this.stmt("UPDATE agent_replies SET reply_message = ?, updated_at = ? WHERE agent_id = ? AND trigger_message = ?")
       .run(replyMessage, nowIso(), agentId, triggerMessage);
+  }
+
+  /**
+   * Pause or resume. Durable on purpose: an in-memory pause would be undone by a restart, which is
+   * exactly when an operator's "hold off" would get quietly reversed.
+   */
+  setAgentPaused(agentId: string, paused: boolean): AgentConfig | null {
+    const result = this.stmt("UPDATE agents SET paused_at = ?, updated_at = ? WHERE participant_id = ?")
+      .run(paused ? nowIso() : null, nowIso(), agentId);
+    return Number(result.changes) === 0 ? null : this.getAgent(agentId);
+  }
+
+  /**
+   * The claim still owed for a trigger, if any. A queued turn re-reads this before spending anything, so a
+   * stop reaches work that was already enqueued but had not started.
+   */
+  openAgentReply(agentId: string, triggerMessage: number): { requestId: string; attempt: number } | null {
+    const row = this.stmt(
+      "SELECT request_id, attempt FROM agent_replies WHERE agent_id = ? AND trigger_message = ? AND reply_message = 0",
+    ).get(agentId, triggerMessage) as Row | undefined;
+    return row ? { requestId: text(row.request_id), attempt: Number(row.attempt) } : null;
+  }
+
+  /**
+   * Close every reply this agent owes without answering any of it. This is what makes a stop survive a
+   * restart: recovery re-runs open claims, so aborting only the running task would be reversed on the next
+   * boot. Returns how many were settled.
+   */
+  settleOpenAgentReplies(agentId: string): number {
+    const result = this.stmt(
+      "UPDATE agent_replies SET reply_message = -1, updated_at = ? WHERE agent_id = ? AND reply_message = 0",
+    ).run(nowIso(), agentId);
+    return Number(result.changes);
+  }
+
+  /** Replies this agent owes, oldest first — what a resume hands back to the queue. */
+  pendingAgentRepliesFor(agentId: string): { agentId: string; triggerMessage: number; attempt: number; requestId: string }[] {
+    return (
+      this.stmt(
+        "SELECT agent_id, trigger_message, attempt, request_id FROM agent_replies WHERE agent_id = ? AND reply_message = 0 ORDER BY trigger_message",
+      ).all(agentId) as Row[]
+    ).map((row) => ({
+      agentId: text(row.agent_id),
+      triggerMessage: Number(row.trigger_message),
+      attempt: Number(row.attempt),
+      requestId: text(row.request_id),
+    }));
   }
 
   /**
@@ -968,6 +1018,7 @@ export class ChatStore {
                 SUM(CASE WHEN outcome = 'replied' THEN 1 ELSE 0 END) AS replied,
                 SUM(CASE WHEN outcome = 'silent' THEN 1 ELSE 0 END) AS silent,
                 SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN outcome = 'stopped' THEN 1 ELSE 0 END) AS stopped,
                 COALESCE(SUM(input_tokens), 0) AS input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens,
                 COALESCE(SUM(total_tokens), 0) AS total_tokens,
@@ -983,6 +1034,7 @@ export class ChatStore {
       replied: Number(row.replied ?? 0),
       silent: Number(row.silent ?? 0),
       failed: Number(row.failed ?? 0),
+      stopped: Number(row.stopped ?? 0),
       inputTokens: Number(row.input_tokens ?? 0),
       outputTokens: Number(row.output_tokens ?? 0),
       totalTokens: Number(row.total_tokens ?? 0),
