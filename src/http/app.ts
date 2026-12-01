@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import type { Config } from "../config.ts";
+import type { Conversation } from "../store/entities.ts";
 import { type ChatStore, type Message, NewAgentInput, AgentPatch, StoreError } from "../store/index.ts";
 import { conversationMarkdown, exportFileName, EXPORT_MESSAGE_CEILING } from "./export.ts";
 import { discoverModels, envCredentialResolver } from "../agent/models.ts";
@@ -159,6 +160,33 @@ export function createApp(deps: AppDeps): Hono {
 
   const auth = (): AuthDeps => ({ store, tokens, adminToken: config.ADMIN_TOKEN, adminParticipantId: deps.adminParticipantId });
   const principal = (c: Context): Principal => requirePrincipal(c, auth());
+
+  /**
+   * Read authorization for one conversation, shared by the message log and the export so the two can never
+   * drift into different privacy rules.
+   *
+   * Members always read. The admin credential may also read a conversation nobody placed it in — an operator
+   * who cannot see their own server cannot debug or moderate one — but never invisibly: the caller gets `true`
+   * back to mark on the response, and every such read is logged as its own JSON line. Other people's DMs
+   * additionally obey `ADMIN_PEEK_DMS`, because "admins can read private messages" should be a decision someone
+   * made rather than a property nobody thought about. Moderators are excluded on purpose: delegating room
+   * hygiene is not delegating the right to read conversations they were never in.
+   */
+  const authorizeRead = (c: Context, conversation: Conversation): boolean => {
+    const who = principal(c);
+    if (store.isMember(who.participantId, conversation.id)) return false;
+    const admin = requireAdmin(c, auth());
+    if (conversation.kind === "dm" && !config.ADMIN_PEEK_DMS) throw new HttpError(403, "not a member");
+    console.warn(
+      JSON.stringify({
+        msg: "admin_peek",
+        adminParticipantId: admin.participantId,
+        conversationId: conversation.id,
+        conversationKind: conversation.kind,
+      }),
+    );
+    return true;
+  };
 
   const startedAt = Date.now();
   let activeStreams = 0;
@@ -485,6 +513,32 @@ export function createApp(deps: AppDeps): Hono {
 
   // ---- conversations & messages ----------------------------------------------
 
+  /**
+   * Admin-only browser over every conversation on the server, including ones the admin was never placed in.
+   * This is the entry point for peeking, so it exists as its own route rather than a flag on `/conversations`:
+   * the ordinary listing must keep returning exactly what the caller can see as a participant.
+   */
+  app.get("/admin/conversations", (c) => {
+    requireAdmin(c, auth());
+    return c.json({
+      peekDmsEnabled: config.ADMIN_PEEK_DMS,
+      conversations: store.listAllConversationsWithStats().map(({ conversation, memberCount, messageCount, lastActivityAt }) => {
+        // Sorted by name rather than by join order. `membersOf` breaks join-time ties on the participant id, and
+        // a DM created in one transaction joins both parties in the same millisecond — so an unsorted title would
+        // read "Alice ↔ Bob" today and "Bob ↔ Alice" after a restore, for a conversation that never changed.
+        const members = [...store.membersOf(conversation.id)].sort((a, b) =>
+          a.displayName < b.displayName ? -1 : a.displayName > b.displayName ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+        );
+        // A DM has no name of its own, and the reader is usually neither party — so show both sides.
+        const title =
+          conversation.kind === "room"
+            ? conversation.name ?? "room"
+            : members.map((member) => member.displayName).join(" ↔ ") || "direct message";
+        return { id: conversation.id, kind: conversation.kind, title, members, memberCount, messageCount, lastActivityAt };
+      }),
+    });
+  });
+
   /** Conversations the caller belongs to, titled and with the DM peer resolved for display. */
   app.get("/conversations", (c) => {
     const who = principal(c);
@@ -508,30 +562,35 @@ export function createApp(deps: AppDeps): Hono {
     });
   });
 
-  /** Read a conversation's log. Members only — DMs are never readable by third parties. */
+  /**
+   * Read a conversation's log. Members read; the admin credential may also read without membership, and that
+   * is marked in the payload so a client never has to guess why it was handed a room it is not in. Anyone else
+   * still gets 403 — see `authorizeRead`.
+   */
   app.get("/conversations/:id/messages", (c) => {
-    const who = principal(c);
     const id = c.req.param("id");
     const conversation = store.getConversation(id);
     if (!conversation) throw new HttpError(404, "no such conversation");
-    if (!store.isMember(who.participantId, id)) throw new HttpError(403, "not a member");
+    const peeking = authorizeRead(c, conversation);
     const after = queryInt(c.req.query("after"), "after", { fallback: 0, max: Number.MAX_SAFE_INTEGER });
     const limit = queryInt(c.req.query("limit"), "limit", { fallback: 100, min: 1, max: 500 });
-    return c.json({ messages: store.listMessages(id, { after, limit }) });
+    return c.json({ messages: store.listMessages(id, { after, limit }), ...(peeking ? { peek: true } : {}) });
   });
 
   /**
    * Markdown transcript of one conversation, for keeping or sharing outside this server.
    *
-   * Gated exactly like a message read (membership), because an export is the same information with a
-   * longer shelf life. Removed messages appear as tombstones, never their originals — see export.ts.
+   * Gated exactly like a message read — membership, or an admin peek — because an export is the same
+   * information with a longer shelf life. A peeked export says so in its front matter and in the document body,
+   * so a transcript that left the server this way is distinguishable from one a participant exported.
+   * Removed messages appear as tombstones, never their originals — see export.ts.
    */
   app.get("/conversations/:id/export.md", (c) => {
     const who = principal(c);
     const id = c.req.param("id");
     const conversation = store.getConversation(id);
     if (!conversation) throw new HttpError(404, "no such conversation");
-    if (!store.isMember(who.participantId, id)) throw new HttpError(403, "not a member");
+    const peeking = authorizeRead(c, conversation);
 
     // Walk the paged read rather than adding an unbounded store query: 500 hydrated rows at a time,
     // hard-stopped so one huge transcript cannot pin memory for the whole process.
@@ -550,7 +609,7 @@ export function createApp(deps: AppDeps): Hono {
     const markdown = conversationMarkdown(
       { conversation, title, participants: members.map((member) => ({ displayName: member.displayName, kind: member.kind })) },
       messages,
-      { exportedBy: store.getParticipant(who.participantId)?.displayName },
+      { exportedBy: store.getParticipant(who.participantId)?.displayName, adminPeek: peeking },
     );
 
     return new Response(markdown, {

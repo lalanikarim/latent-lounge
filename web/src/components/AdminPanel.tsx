@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type JSX } from "react";
-import type { DiscoveredModel, NewAgentInput } from "../api/client.ts";
-import type { Agent, AgentTokenRecord, ApprovalRecord, MemoryView, Participant } from "../api/types.ts";
+import { ApiError, type DiscoveredModel, type NewAgentInput } from "../api/client.ts";
+import type { Agent, AgentTokenRecord, ApprovalRecord, InspectedConversation, MemoryView, Message, Participant } from "../api/types.ts";
+import { MessageItem } from "./MessageList.tsx";
 import { useSession } from "../state/session.tsx";
 
 const TOOL_HINTS: Record<string, string> = {
@@ -17,7 +18,7 @@ export function AdminPanel({
   onModeratorChanged?: () => void;
 }): JSX.Element {
   const { api } = useSession();
-  const [tab, setTab] = useState<"agents" | "memory" | "approvals" | "people">("agents");
+  const [tab, setTab] = useState<"agents" | "memory" | "approvals" | "people" | "inspect">("agents");
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -74,6 +75,9 @@ export function AdminPanel({
         <Tab active={tab === "people"} onClick={() => setTab("people")}>
           People
         </Tab>
+        <Tab active={tab === "inspect"} onClick={() => setTab("inspect")}>
+          Inspect
+        </Tab>
       </header>
 
       {error ? <p className="border-b border-danger/40 bg-danger/10 px-5 py-2 text-xs text-danger">{error}</p> : null}
@@ -82,6 +86,7 @@ export function AdminPanel({
       {tab === "memory" ? <MemoryTab agents={agents} /> : null}
       {tab === "approvals" ? <ApprovalsTab onCount={setPendingApprovals} tick={approvalsTick} /> : null}
       {tab === "people" ? <PeopleTab onChanged={() => onModeratorChanged?.()} /> : null}
+      {tab === "inspect" ? <InspectTab /> : null}
     </section>
   );
 }
@@ -168,6 +173,185 @@ function PeopleTab({ onChanged }: { onChanged: () => void }): JSX.Element {
           ))}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+/**
+ * Conversation inspector: read any room or direct message without joining it.
+ *
+ * Deliberately a snapshot, not a live view. The event stream is cookie-scoped and membership-filtered, so
+ * following a conversation you are not in would mean putting the admin credential into a URL — and an operator
+ * who wants to watch a room should be added to it, where everyone can see that. There is also no composer:
+ * peeking is reading, not speaking. The server marks these reads `peek` and logs each one.
+ */
+function InspectTab(): JSX.Element {
+  const { api } = useSession();
+  const [conversations, setConversations] = useState<InspectedConversation[] | null>(null);
+  const [peekDmsEnabled, setPeekDmsEnabled] = useState(true);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [selectedKind, setSelectedKind] = useState<InspectedConversation["kind"] | null>(null);
+  const [messages, setMessages] = useState<Message[] | null>(null);
+  const [peeking, setPeeking] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  const [exporting, setExporting] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .inspectConversations()
+      .then((result) => {
+        if (cancelled) return;
+        setConversations(result.conversations);
+        setPeekDmsEnabled(result.peekDmsEnabled);
+        setListError(null);
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return;
+        setListError(cause instanceof Error ? cause.message : "failed to list conversations");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, tick]);
+
+  const current = conversations?.find((conversation) => conversation.id === selected) ?? null;
+
+  // Deliberately keyed on the id and kind chosen, not on `current`: `current` is a fresh object identity every
+  // time the list reloads, which would make this effect re-run for reasons unrelated to what the operator asked.
+  useEffect(() => {
+    if (selected === null || selectedKind === null) {
+      setMessages(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .inspectMessages(selected)
+      .then((result) => {
+        if (cancelled) return;
+        setMessages(result.messages);
+        setPeeking(result.peek === true);
+        setReadError(null);
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return;
+        setMessages(null);
+        setPeeking(false);
+        // A 403 on a DM is usually the deployment switch, not a bug — say which one it was.
+        setReadError(
+          cause instanceof ApiError && cause.status === 403 && selectedKind === "dm" && !peekDmsEnabled
+            ? "Direct messages are closed to admins on this server (ADMIN_PEEK_DMS=false)."
+            : cause instanceof Error
+              ? cause.message
+              : "failed to read conversation",
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, selected, selectedKind, peekDmsEnabled, tick]);
+
+  const downloadTranscript = useCallback(async () => {
+    if (current === null || exporting) return;
+    setExporting(true);
+    try {
+      const { markdown, filename } = await api.inspectExport(current.id);
+      if (typeof URL.createObjectURL !== "function") return; // non-browser test environment
+      const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename ?? `${current.title.replace(/[^\w-]+/g, "-")}.md`;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    } catch (cause) {
+      setReadError(cause instanceof Error ? cause.message : "export failed");
+    } finally {
+      setExporting(false);
+    }
+  }, [api, current, exporting]);
+
+  return (
+    <div className="flex min-h-0 flex-1">
+      <div className="flex w-72 shrink-0 flex-col border-r border-line">
+        <div className="flex items-center gap-2 px-3 py-2">
+          <button onClick={() => setTick((n) => n + 1)} className="text-xs text-muted hover:text-ink" title="Reload the conversation list">
+            Refresh
+          </button>
+          {peekDmsEnabled ? null : (
+            <span className="text-[10px] text-muted" title="ADMIN_PEEK_DMS=false">
+              DMs closed to admins
+            </span>
+          )}
+        </div>
+        {listError ? <p className="px-3 pb-2 text-xs text-danger">{listError}</p> : null}
+        {conversations === null && listError === null ? <p className="px-3 text-sm text-muted">Loading…</p> : null}
+        <ul className="min-h-0 flex-1 overflow-y-auto p-2">
+          {(conversations ?? []).map((conversation) => (
+            <li key={conversation.id}>
+              <button
+                onClick={() => {
+                  setSelected(conversation.id);
+                  setSelectedKind(conversation.kind);
+                }}
+                title={`Read ${conversation.title}`}
+                className={`w-full rounded-lg px-3 py-1.5 text-left ${selected === conversation.id ? "bg-surface-raised" : "hover:bg-surface-raised/50"}`}
+              >
+                <span className="flex items-baseline gap-1.5">
+                  <span className="text-xs text-muted">{conversation.kind === "room" ? "#" : "↔"}</span>
+                  <span className={`truncate text-sm ${selected === conversation.id ? "text-ink" : "text-muted"}`}>{conversation.title}</span>
+                  <span className="ml-auto text-[10px] text-muted">{conversation.messageCount}</span>
+                </span>
+                <span className="block truncate pl-4 text-[11px] text-muted">
+                  {conversation.memberCount} member{conversation.memberCount === 1 ? "" : "s"}
+                  {conversation.lastActivityAt === null ? " · empty" : ` · ${new Date(conversation.lastActivityAt).toLocaleString()}`}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      <div className="min-w-0 flex-1 overflow-y-auto">
+        {current === null ? (
+          <p className="p-5 text-sm text-muted">Pick a conversation to read. Nothing here posts, joins, or marks anything as read.</p>
+        ) : (
+          <>
+            <div className="sticky top-0 flex items-center gap-3 border-b border-line bg-surface px-4 py-2">
+              <h3 className="truncate text-sm font-semibold">{current.title}</h3>
+              <span className="truncate text-[11px] text-muted">{current.members.map((member) => member.displayName).join(", ")}</span>
+              <button onClick={() => setTick((n) => n + 1)} className="ml-auto text-xs text-muted hover:text-ink">
+                Reload
+              </button>
+              <button onClick={() => void downloadTranscript()} className="text-xs text-muted hover:text-ink" disabled={exporting}>
+                {exporting ? "Exporting…" : "Export"}
+              </button>
+            </div>
+            {peeking ? (
+              <p className="border-b border-warning/40 bg-warning/10 px-4 py-2 text-xs text-warning">
+                You are not a member of this conversation. It was opened with the admin credential, and that access is in
+                the server log.
+              </p>
+            ) : null}
+            {readError ? <p className="px-4 py-2 text-xs text-danger">{readError}</p> : null}
+            {messages === null && readError === null ? <p className="p-4 text-sm text-muted">Loading…</p> : null}
+            {messages !== null ? (
+              messages.length === 0 ? (
+                <p className="p-4 text-sm text-muted">No messages.</p>
+              ) : (
+                <div className="py-2">
+                  {messages.map((message) => (
+                    <MessageItem key={message.id} message={message} isOwn={false} />
+                  ))}
+                </div>
+              )
+            ) : null}
+          </>
+        )}
+      </div>
     </div>
   );
 }

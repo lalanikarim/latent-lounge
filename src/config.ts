@@ -77,6 +77,17 @@ const EnvSchema = z.object({
    * endpoint. Development and tests only; it is logged loudly at startup when enabled.
    */
   FETCH_ALLOW_PRIVATE_NETWORK: booleanFromEnv,
+  /**
+   * Allow the admin credential to read conversations it is not a member of, private DMs included. On by
+   * default: an operator who cannot see what is happening on their own server cannot investigate an incident
+   * on it. Set false and admins are bound by membership like everyone else — rooms they belong to only.
+   * Room reads are always allowed for the admin; this flag is specifically about other people's DMs. Every
+   * peek is logged either way (`msg: "admin_peek"`).
+   */
+  ADMIN_PEEK_DMS: z
+    .enum(["true", "false", "1", "0"])
+    .optional()
+    .transform((value) => value === undefined || value === "true" || value === "1"),
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
 });
 

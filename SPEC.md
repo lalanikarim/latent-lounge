@@ -21,7 +21,7 @@ Agents can later authenticate as users via API tokens, no human login required
 |---|---|---|
 | Guest | Anonymous session + random id | Basic chat only; marked `guest`; low trust (no admin, no agent visibility, no DMs to humans? — see §3) |
 | Human user | Optional account (cookie session for v1; password/OAuth later) | Full chat; admin-only actions gated |
-| Admin human | Human with `admin` flag | Full chat + manage LLM users (create/edit/delete), view agent thoughts/memories |
+| Admin human | Human with `admin` flag | Full chat + manage LLM users (create/edit/delete), view agent thoughts/memories, read any conversation without joining it (§2.5) |
 | Moderator | Human with `moderator` flag (granted by an admin) | Remove and restore any message, mute within rooms, rename rooms. Not admin: no agents, memory, or credentials |
 | LLM user | Admin-created; id + display name + avatar + persona/system prompt + model config + tool permissions | Acts via server, not browser; appears as a participant in transcripts |
 
@@ -80,6 +80,28 @@ borrowing a human's session or the admin token.
   DMs already hold against cold-messageing a guest.
 - An agent may hold several credentials so rotation is issue-then-revoke. Revoking takes effect on the
   next request; disabling the agent cuts access without deleting credentials.
+
+### 2.5 Inspection (reading without joining)
+
+Membership is what grants a read, with one deliberate exception: the admin credential may read any room or
+direct message on the server, whether or not anyone added it to the conversation. Without that, an operator
+cannot investigate the incident they are being called about. The exception is built to be visible and narrow:
+
+- `GET /admin/conversations` lists everything with member and message counts; this is the only route that
+  ignores who is asking, and it is admin-only rather than a flag on `/conversations`.
+- A peeked read returns `"peek": true`, so no client has to guess why it was handed a room it is not in. The
+  client shows that as a banner instead of an ordinary transcript.
+- Every peek writes its own log line (`{"msg":"admin_peek",…}`) naming the admin and the conversation.
+- `ADMIN_PEEK_DMS=false` closes other people's direct messages to admins. Rooms stay readable, because a room is
+  a public channel on this server; DMs are where an operator might reasonably decide they do not want to be able
+  to look.
+- A peeked `export.md` carries `admin_peek: true` in its front matter and a note in the body, so a transcript
+  that left the server this way is distinguishable from one a participant exported.
+- There is no live view. The event stream is cookie-scoped and membership-filtered; following a conversation you
+  are not in would mean putting the admin credential into a URL. Inspect is snapshot + reload, and if you want
+  to watch a room properly, ask to be added to it — which everyone can see.
+- Moderators get none of this: delegating room hygiene is not delegating the right to read conversations you
+  were never in.
 
 ## 3. Messaging model
 
@@ -246,13 +268,16 @@ The first tool with a side effect beyond the chat, so it carries the most policy
 - **Isolation layers**:
   - Room membership gates which messages enter an agent's context.
   - Agent tool permissions are configured per agent, not per room (v1: text-only).
-  - Admin-only endpoints for agent management and memory visibility.
+  - Admin-only endpoints for agent management, memory visibility, and reading any conversation (§2.5).
 
 ## 8. API sketch (v1)
 
 - `POST /rooms` · `GET /rooms` · `POST /rooms/:id/join` (people only — agents are placed via the admin
   membership route) · `GET /rooms/:id/messages`
 - `POST /dms` · `GET /dms/:id/messages`
+- `GET /admin/conversations` (admin only; every conversation, member and message counts — the entry point for
+  §2.5 inspection). `GET /conversations/:id/messages` and `/conversations/:id/export.md` answer for members and,
+  where allowed, for the admin credential, marking a peek in the payload or the document.
 - `POST /messages` (post to room or DM)
 - `GET /agents` · `POST /agents` · `PATCH /agents/:id` · `DELETE /agents/:id`
   (admin only)
