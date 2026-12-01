@@ -27,6 +27,11 @@ export type Message = {
   authorName: string;
   body: string;
   replyTo: number | null;
+  /**
+   * `operator` when the message was sent with the admin credential — an instruction to agents rather than
+   * participant chatter. Optional because a client talking to an older server simply never sees it.
+   */
+  authority?: "participant" | "operator";
   /** Present when a moderator removed this message; `body` is then the tombstone. */
   removal?: MessageRemoval | null;
   attachments?: Attachment[];

@@ -110,6 +110,9 @@ function messageFrom(row: Row): Message {
     authorName: text(row.author_name),
     body: text(row.body),
     replyTo: numOrNull(row.reply_to),
+    // Guarded rather than assumed present: a row read from a database that has not run migration v12 yet
+    // must still parse, and 'participant' is the only safe reading of an unmarked message.
+    authority: row.authority === null || row.authority === undefined ? "participant" : text(row.authority),
     removal: null,
     attachments: [],
     createdAt: text(row.created_at),
@@ -336,6 +339,11 @@ export class ChatStore {
     authorId: string;
     body: string;
     replyTo?: number | null;
+    /**
+     * `operator` only when the write was authorized by the admin credential. The caller decides nothing
+     * about its own authority — routes derive it from the principal, so a participant cannot ask for it.
+     */
+    authority?: Message["authority"];
     /** Attachment ids previously uploaded by this participant; each may serve exactly one message. */
     attachments?: readonly string[];
   }): Message {
@@ -350,8 +358,8 @@ export class ChatStore {
       throw new StoreError("forbidden", `${input.authorId} is muted in ${input.conversationId}`);
     }
     const created = this.stmt(
-        `INSERT INTO messages (conversation_id, author_id, author_kind, author_name, body, reply_to, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (conversation_id, author_id, author_kind, author_name, body, reply_to, authority, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.conversationId,
@@ -360,6 +368,7 @@ export class ChatStore {
         author.displayName,
         input.body,
         input.replyTo ?? null,
+        input.authority ?? "participant",
         nowIso(),
       );
     const messageId = Number(created.lastInsertRowid);

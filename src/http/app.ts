@@ -562,12 +562,23 @@ export function createApp(deps: AppDeps): Hono {
     if (body.attachments.length > config.ATTACHMENTS_PER_MESSAGE) {
       throw new HttpError(422, `at most ${config.ATTACHMENTS_PER_MESSAGE} attachments per message`);
     }
+    // An operator directive is a message *signed* as operator, not merely typed by someone who happens to
+    // hold admin rights: the credential in use is the intent signal, and it is the only thing that can put
+    // text outside <untrusted>. Nothing in the body influences this.
+    const authority = who.isAdmin && who.via === "admin-token" ? "operator" : "participant";
+    if (authority === "operator" && !store.isMember(who.participantId, body.conversationId)) {
+      // Posting as operator means speaking as the admin participant, and posting still requires membership
+      // — that invariant is worth more than a special case beside it. So the admin joins, silently and
+      // idempotently, rather than the route inventing a way to speak into a room it is not in.
+      store.join(who.participantId, body.conversationId);
+    }
     const message = store.postMessage({
       conversationId: body.conversationId,
       authorId: who.participantId,
       body: body.body,
       ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }),
       ...(body.attachments.length > 0 ? { attachments: body.attachments } : {}),
+      authority,
     });
     bus.publish(message);
     return c.json({ message }, 201);

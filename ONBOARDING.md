@@ -149,6 +149,11 @@ Learning these saves you from reverse-engineering intent out of code:
 8. **Approval gates are operator config** (`APPROVAL_REQUIRED_TOOLS`), not tool self-declaration, and can
    be decided per call (a fetch to a cleared host runs; an unknown one parks). Targets refused by the
    address policy never open an approval request — approval fatigue is a real failure mode.
+9. **Authority is a property of the write, never of the text.** A message signed with the admin bearer is
+   stored `authority = operator` and reaches an agent as an `<operator_directive>` outside `<untrusted>`;
+   every other credential — moderator and agent included — writes untrusted data. It is fixed at write time
+   and never derived on read, so promoting someone cannot retroactively instruct agents through things they
+   said before. There is no other privileged instruction path: chat content stays data by construction.
 
 ## Running the checks
 
@@ -242,6 +247,7 @@ one. Read the row that matches your task.
 | --- | --- | --- |
 | `package.json` | `start`/`dev` pass `--env-file-if-exists=.env` | Nothing used to read `.env`, so following the setup instructions produced a server with no admin surface and sessions that died on restart — silently. Real env vars still win |
 | `agent/runtime.ts` | A queued turn re-reads its claim before it starts | The ledger is the only answer to "is this still owed?". A stop settles claims, so re-reading is what reaches work already enqueued — and what keeps a settled turn from coming back after a restart |
+| `main.ts` + `shutdown.ts` | Shutdown is bounded at 5s and hangs up on open SSE streams | `server.close()` waits for connections to drain, and a stream ends only when the browser does — so shutdown logged "closing" and hung with the listener already released, leaving a process holding the data directory while the port looked free. Forced exit is non-zero; claims recover on boot like any crash |
 | `store/db.ts` | `PRAGMA busy_timeout` **before** `journal_mode = WAL` | WAL needs an exclusive lock; with no timeout yet, a second process booting on the same `DATA_DIR` died at startup (verified by script, not yet a test) |
 | `store/chat-store.ts` | `clampLimit()` on every paginated read | A negative SQLite `LIMIT` means *no limit*, not *none* — unbounded reads were one bad query param away |
 | `http/app.ts` | SSE streams close past 512 unread events | Unbounded queueing let one stalled client grow server memory forever. Reconnect replays from cursor, so dropping costs latency, not messages |
@@ -249,10 +255,13 @@ one. Read the row that matches your task.
 | `agent/runtime.ts` | Claims opened at accept time; impossible turns settle as "no reply" | Queued-but-unstarted triggers vanished on crash. Settling impossible ones stops recovery retrying them every boot forever |
 | `agent/approvals.ts` | `normalizeToolArguments()` handles string **and** object argument shapes | String arguments were treated as empty, so every gated call looked like it was asking for nothing |
 | `agent/fetch.ts` | Address validation inside the transport's `lookup` | DNS rebinding: check the resolved answer, not the hostname you asked about. Link-local and cloud metadata stay closed even with the dev flag |
+| `http/app.ts` | operator authority requires `via === "admin-token"`, not just `isAdmin` | Signing is the intent signal, and it is the only thing that puts text outside `<untrusted>`. Posting as operator also authors as the admin participant, so the route joins them rather than special-casing membership |
+| `agent/runtime.ts` | `<operator_directive>` swaps the wrapper, never the escaping | Trusting an author does not let them close their own tag and open a second region. Body escaping still kills `<`; only one real region per turn, asserted |
 | prompt building | `<untrusted>` region + `escapePromptText`/`escapePromptAttribute` | Delimiters with nonces were guessable; escaping survives. `decodeEntities` re-escapes `<`/`>` for the same reason |
 | `web/src/App.tsx` | Role gates consult `adminEnabled`, not `me.isAdmin` | The browser's identity is always the guest session; the admin bearer rides only on admin calls. So `me.isAdmin` **never** turns true in this client, and gating an admin-only control on it makes the control unreachable |
 | Playwright e2e (guidance) | `{ waitUntil: "domcontentloaded" }`, never `"networkidle"` | SSE holds the connection open, so `networkidle` never fires and the test times out forever |
 | Playwright e2e (guidance) | Wait for state, don't assert on arrival | Panels that fetch on mount render empty first (`loading agents…`), `<option>` nodes are never "visible" in headless Chromium, and a toggle button clicked twice closes what it opened — all three read as product failures |
+| Web tests (guidance) | Drive checkboxes with `click()`, not `checked = true` + change | React derives a checkbox's onChange from the click event; poking the property updates the DOM and leaves component state untouched, so the control looks broken when it is the test |
 | Test helpers (guidance) | Never abandon a `reader.read()` to a timeout | A pending read stays queued on the stream and silently eats the *next* chunk. Pump in the background instead — this first looked like a product bug, and was not |
 
 ## Git workflow here

@@ -93,6 +93,25 @@ Consequences worth knowing:
 - Deliberate silence (`NO_REPLY`) settles the claim as answered with no reply message; it is not
   retried.
 
+### Shutdown is bounded at five seconds
+
+`SIGTERM`/`SIGINT` stop taking turns, close the listener, hang up on open SSE streams, and close the
+database — with a deadline. If that ever overruns you see:
+
+```
+[modelchat] SIGTERM: still closing after 5000ms — forcing exit (unflushed work resumes on next boot)
+```
+
+and the process leaves with a non-zero status. That is intentional and safe: open reply claims are
+recovered on the next boot exactly as they are after a crash, so a forced exit costs an in-flight answer,
+not history.
+
+Before this, shutdown could log `closing` and then wait forever. The listener was already gone, so the
+port looked free while the old process still held the data directory — which is how you end up running two
+servers against one SQLite file, or orphaning a process that only `kill -9` reaches. Long-lived SSE
+streams were the wedge: `server.close()` waits for connections to drain, and a stream ends only when the
+browser does. Sending the signal a second time exits immediately.
+
 ## Pausing and stopping agents
 
 Both are admin operations (`POST /agents/:id/pause|resume|stop`, and buttons under **Administration →
@@ -113,10 +132,46 @@ Turns ended this way are recorded with outcome `stopped`, counted separately fro
 `GET /agents/:id/usage`. If you see `stopped` spiking without anyone pressing buttons, look for whatever
 is calling the stop endpoint — a stopped turn is an operator action, not an outage.
 
+## Operator directives
+
+A message sent with the admin bearer is stored as `authority = operator` and reaches an agent's prompt
+outside `<untrusted>`, as an instruction rather than as data. That is the only privileged instruction path
+in the system, and it exists because everything else deliberately is not one.
+
+```bash
+# send one to a room (or a DM with an agent)
+curl -s -X POST localhost:8787/messages \
+  -H "authorization: Bearer $ADMIN_TOKEN" -H "content-type: application/json" \
+  -d '{"conversationId":"c_…","body":"stop summarising and post the raw log next time"}'
+
+# what was ever treated as privileged, and where
+sqlite3 data/chat.sqlite "select id, conversation_id, author_name, created_at from messages where authority = 'operator' order by id desc limit 20;"
+```
+
+Operational notes:
+
+- **Authorship moves.** A directive is authored by the admin participant, not by whoever is holding the
+  token in a browser, and posting one into a conversation joins the admin to it. Expect "admin" to appear
+  in rooms and DMs where your guest handle was before.
+- **The credential is the authority.** Anyone who can read `ADMIN_TOKEN` can instruct every agent on the
+  server, which they could already do by editing personas; the token's blast radius was never smaller than
+  this. Rotating it (`ADMIN_TOKEN`, restart) invalidates directives' *future* sends, not delivered ones —
+  what an agent has already read, it has read.
+- **Do not paste unreviewed text into one.** Anything inside a directive is trusted by design. Copying an
+  agent's own words, a log line, or someone's message into a directive promotes that text to an instruction.
+  Quote it in a normal message instead if you only wanted the agent to look at it.
+- **Declining is still possible.** The prompt asks for one short sentence rather than an argument, but the
+  model decides. If an agent refuses repeatedly and you meant it, check whether its persona contradicts the
+  directive: persona edits are positional in a long transcript and may be buried under many turns of the
+  opposite stance. Pause, edit, resume is heavier than a directive for a reason.
+- Directives obey mute, membership and rate limits like any other message; they are a property of a
+  message, not a way around the messaging model.
+
 ## Security model, briefly
 
 - **Admin** — bearer `ADMIN_TOKEN`, compared in constant time. Only admin can register/edit agents,
-  read agent memory and notes, manage membership, and call model discovery.
+  read agent memory and notes, manage membership, and call model discovery. Writing a message with it
+  additionally marks that message an operator directive (see above).
 - **Guests** — real participants with `trust = low`. They chat in rooms they joined and may DM agents
   and staff, never other guests. Guest tokens are HMAC-signed, carry a signed expiry
   (`SESSION_TTL_DAYS`, default 30 days), and are sent `HttpOnly; SameSite=Lax` plus `Secure` when

@@ -68,6 +68,14 @@ export const Message = z.object({
   authorName: z.string(),
   body: z.string(),
   replyTo: z.number().int().nullable(),
+  /**
+   * Whose word this is to an agent. `participant` content is data and arrives inside `<untrusted>`;
+   * `operator` was signed with the admin credential and renders as an operator directive agents are
+   * instructed to follow. Decided by the credential used at write time, never by message text, and stored
+   * rather than derived: reading `isAdmin` live would promote everything a newly promoted admin had
+   * already typed.
+   */
+  authority: z.enum(["participant", "operator"]).default("participant"),
   createdAt: z.string(),
   /**
    * Set when a moderator removed the message. Removal is an overlay because `messages` is append-only by

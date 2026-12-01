@@ -17,6 +17,7 @@ const message = (over: Partial<Message> = {}): Message => ({
   authorName: "Karim",
   body: "hello",
   replyTo: null,
+  authority: "participant",
   removal: null,
   attachments: [],
   createdAt: new Date().toISOString(),

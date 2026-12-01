@@ -320,6 +320,17 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE agents ADD COLUMN paused_at TEXT;
     `,
   },
+  {
+    version: 12,
+    // Who vouched for a message. 'operator' means it was signed with the admin credential, which is what
+    // lets an agent treat it as an instruction instead of as data (SPEC §operator directives). Frozen at
+    // write time — `messages` is append-only by trigger, and that turns out to be exactly the right
+    // property: granting someone admin later must not retroactively promote what they said before.
+    sql: `
+      ALTER TABLE messages ADD COLUMN authority TEXT NOT NULL DEFAULT 'participant'
+        CHECK (authority IN ('participant', 'operator'));
+    `,
+  },
 ];
 
 /** Apply pending migrations inside transactions and record their version. */

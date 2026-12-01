@@ -14,6 +14,7 @@ import { BlobStore, DEFAULT_BLOB_LIMITS } from "./http/blobs.ts";
 import { SessionTokens } from "./http/auth.ts";
 import { ChatStore, migrate, openStoreDatabase } from "./store/index.ts";
 import { createAgentRuntime, type AgentRuntime } from "./agent/runtime.ts";
+import { installShutdownHandlers } from "./shutdown.ts";
 
 export type RunningServer = {
   port: number;
@@ -119,17 +120,21 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
     // Stop taking turns first, then close the socket; unfinished claims are recovered on next boot.
     await runtime.stop();
     await new Promise<void>((resolve) => {
-      server.close(() => resolve());
+      // `close` stops accepting connections and then waits for the ones already open to end — which, with
+      // SSE, is never: a stream stays open until the browser goes away. Drain politely, then destroy what is
+      // left so shutdown cannot be held hostage by a tab nobody closed. Clients reconnect from their cursor
+      // and replay, so nothing is lost by hanging up on them here.
+      const draining = server.close(() => resolve());
+      (server as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
+      void draining;
     });
     db.close();
   };
 
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.on(signal, () => {
-      console.log(`[modelchat] ${signal}: closing`);
-      void close().then(() => process.exit(0));
-    });
-  }
+  // Bounded on purpose. The previous unbounded version logged "closing" and then waited forever on a wedged
+  // runtime or database handle: the listener was already closed, so the port looked free while this process
+  // still held the data directory — which is how two servers end up against one SQLite file.
+  installShutdownHandlers({ close });
 
   return {
     port,

@@ -29,6 +29,14 @@ export function MessageItem({
         <header className="flex items-baseline gap-2">
           <span className={`truncate text-sm font-semibold ${removed === null ? "" : "text-muted line-through"}`}>{message.authorName}</span>
           <AuthorBadge kind={message.authorKind} />
+          {message.authority === "operator" ? (
+            <span
+              className="rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-warning"
+              title="Signed with the admin credential: an instruction to agents, not participant chatter"
+            >
+              operator
+            </span>
+          ) : null}
           <time className="text-[11px] text-muted" dateTime={message.createdAt}>
             {formatTime(message.createdAt)}
           </time>
