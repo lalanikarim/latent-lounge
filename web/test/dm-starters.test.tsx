@@ -61,17 +61,17 @@ async function renderSidebar(props: Partial<Parameters<typeof Sidebar>[0]> = {})
   return container;
 }
 
-/** Button labels carry an inline badge ("message VeraAI"), so matching is by containment. */
-function rows(container: HTMLElement): string[] {
-  return [...container.querySelectorAll("button")].map((b) => b.textContent?.trim() ?? "");
+/** Starters are identified by their hover title, since their label is now a bare name like an open thread. */
+function starter(container: HTMLElement, name: string): HTMLButtonElement | null {
+  return container.querySelector(`button[title="Open a direct message with ${name}"]`);
 }
 
-function offers(container: HTMLElement, label: string): boolean {
-  return rows(container).some((text) => text.includes(label));
+function starters(container: HTMLElement): string[] {
+  return [...container.querySelectorAll("button[title^='Open a direct message']")].map((b) => b.textContent?.trim() ?? "");
 }
 
-function row(container: HTMLElement, label: string): HTMLButtonElement | null {
-  return [...container.querySelectorAll("button")].find((b) => b.textContent?.includes(label)) ?? null;
+function anyButton(container: HTMLElement, text: string): HTMLButtonElement | null {
+  return [...container.querySelectorAll("button")].find((b) => b.textContent?.includes(text)) ?? null;
 }
 
 describe("Sidebar direct message starters", () => {
@@ -88,15 +88,13 @@ describe("Sidebar direct message starters", () => {
     localStorage.clear();
   });
 
-  it("offers the agents directly under Direct messages when there are no threads", async () => {
+  it("lists the people to message under Direct messages, named plainly", async () => {
     const container = await renderSidebar();
-    expect(offers(container, "message Vera")).toBe(true);
-    expect(offers(container, "message Milo")).toBe(true);
-    expect(offers(container, "message admin")).toBe(true);
-    // An agent starter carries the same AI badge the transcripts use.
-    expect(row(container, "message Vera")?.querySelector('[title="llm"]')).not.toBeNull();
+    // Badge text rides along ("VeraAI"); what matters is there is no verb in front of the name.
+    expect(starters(container)).toEqual(["VeraAI", "MiloAI", "admin"]);
+    expect(starter(container, "Vera")?.querySelector('[title="llm"]')).not.toBeNull();
     // Guests may not DM other guests; a row that can only fail is worse than no row.
-    expect(offers(container, "message Someone Else")).toBe(false);
+    expect(starter(container, "Someone Else")).toBeNull();
     expect(container.textContent).toContain("No threads yet");
   });
 
@@ -106,8 +104,7 @@ describe("Sidebar direct message starters", () => {
     const openDm = vi.fn(async (participantId: string) => ({ id: `dm_${participantId}`, kind: "dm", title: "Vera" }) as Conversation);
     const container = await renderSidebar({ api: stubApi({ openDm }), onSelect, onChanged });
 
-    const button = row(container, "message Vera");
-
+    const button = starter(container, "Vera");
     expect(button).not.toBeNull();
     await act(async () => {
       button?.click();
@@ -119,14 +116,14 @@ describe("Sidebar direct message starters", () => {
 
   it("stops offering a peer once a thread with them exists", async () => {
     const container = await renderSidebar({ conversations: [dmWith(VERA)] });
-    // The open thread is listed by name; the starter row for that same person is gone.
-    expect(row(container, "VeraAI")).not.toBeNull();
-    expect(offers(container, "message Vera")).toBe(false);
-    expect(offers(container, "message Milo")).toBe(true);
+    // The open thread is listed; the starter for that same person is gone.
+    expect(anyButton(container, "VeraAI")).not.toBeNull();
+    expect(starter(container, "Vera")).toBeNull();
+    expect(starter(container, "Milo")).not.toBeNull();
   });
 
   it("offers every person to a non-guest, including other guests", async () => {
     const container = await renderSidebar({ me: participant("p_human", "Karim", "human") });
-    expect(offers(container, "message Someone Else")).toBe(true);
+    expect(starter(container, "Someone Else")).not.toBeNull();
   });
 });
