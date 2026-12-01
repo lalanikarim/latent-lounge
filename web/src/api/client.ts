@@ -1,7 +1,19 @@
 // Thin typed fetch wrapper. The guest session rides an HttpOnly cookie, so every request is sent
 // with `credentials: "include"`; admin calls additionally carry the shared bearer token, which the
 // server checks before the cookie and resolves to the admin participant.
-import type { AgentPatch, AgentTokenRecord, ApprovalRecord, Attachment, Agent, Conversation, MemoryView, Message, Participant, Room } from "./types.ts";
+import type {
+  AgentPatch,
+  AgentTokenRecord,
+  ApprovalRecord,
+  Attachment,
+  Agent,
+  Conversation,
+  InspectedConversation,
+  MemoryView,
+  Message,
+  Participant,
+  Room,
+} from "./types.ts";
 
 export class ApiError extends Error {
   constructor(
@@ -54,10 +66,16 @@ export function createApiClient(options: ClientOptions = {}) {
   }
 
   /** Non-JSON body with the same auth as JSON calls. Returns the server's filename when it offered one. */
-  async function requestFile(path: string): Promise<{ body: string; filename: string | undefined }> {
-    // Cookie only, like other chat calls: the export is rendered for the session's own identity, and
-    // the admin bearer would resolve it to the admin participant instead.
-    const response = await fetch(`${base}${path}`, { credentials: "include" });
+  async function requestFile(
+    path: string,
+    init: { admin?: boolean } = {},
+  ): Promise<{ body: string; filename: string | undefined }> {
+    // Cookie by default, like other chat calls: a participant's export is rendered for their own identity, and
+    // the admin bearer would resolve it to the admin participant instead. The inspector passes `admin`.
+    const headers = new Headers();
+    const token = init.admin === true ? options.adminToken?.() : undefined;
+    if (token) headers.set("authorization", `Bearer ${token}`);
+    const response = await fetch(`${base}${path}`, { headers, credentials: "include" });
     if (!response.ok) {
       throw new ApiError(response.status, (await readError(response)) ?? `request failed (${response.status})`);
     }
@@ -74,6 +92,19 @@ export function createApiClient(options: ClientOptions = {}) {
     session: () => request<{ participant: Participant | null; isAdmin: boolean }>("/session"),
 
     participants: async () => (await request<{ participants: Participant[] }>("/participants")).participants,
+
+    // ---- admin inspection ---------------------------------------------------------------
+    // Every call below rides the admin bearer, so it is the credential doing the reading and the server logs
+    // it as such. `peekDmsEnabled` tells the UI whether other people's DMs are readable on this deployment.
+    inspectConversations: () =>
+      request<{ peekDmsEnabled: boolean; conversations: InspectedConversation[] }>("/admin/conversations", { admin: true }),
+    inspectMessages: async (conversationId: string, limit = 200) =>
+      request<{ messages: Message[]; peek?: boolean }>(`/conversations/${conversationId}/messages?limit=${limit}`, { admin: true }),
+    /** Export a conversation as the admin. A peeked export says so in the file, so provenance survives. */
+    inspectExport: async (conversationId: string) => {
+      const { body, filename } = await requestFile(`/conversations/${conversationId}/export.md`, { admin: true });
+      return { markdown: body, filename };
+    },
 
     rooms: async () => (await request<{ rooms: Room[] }>("/rooms")).rooms,
     createRoom: async (name: string) => (await request<{ room: Room }>("/rooms", { method: "POST", body: JSON.stringify({ name }) })).room,

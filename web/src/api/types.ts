@@ -58,6 +58,21 @@ export type Conversation = {
   muted?: boolean;
 };
 
+/**
+ * A conversation as the admin inspector sees it — including ones the admin was never placed in. `title` is
+ * resolved server-side: a room's name, or both sides of a DM joined with "↔", because whoever is reading is
+ * usually neither party.
+ */
+export type InspectedConversation = {
+  id: string;
+  kind: ConversationKind;
+  title: string;
+  members: Participant[];
+  memberCount: number;
+  messageCount: number;
+  lastActivityAt: string | null;
+};
+
 export type AgentSummary = {
   participantId: string;
   displayName: string;

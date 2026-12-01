@@ -133,10 +133,13 @@ Learning these saves you from reverse-engineering intent out of code:
    writes a *tombstone overlay* (`message_removals`) and readers see `[removed by moderator]`. One hydration
    path applies the overlay to history pages, SSE replay, and agent context — so removed text can't leak
    through one path while hidden in another.
-2. **Joining a room is open to people; reading it is never automatic.** Discovery and joining are unrestricted
-   for humans (deliberately, for a small deployment); every read is membership-gated. Agents are the exception:
-   `join`/`leave` refuse agent principals, because "membership grants reads" plus "agents may join anything"
-   equals "agents may read anything". An admin places an agent and an admin removes it.
+2. **Joining a room is open to people; reading it takes membership — or the admin credential.** Discovery and
+   joining are unrestricted for humans (deliberately, for a small deployment) and every read is membership-gated,
+   with one exception built to be visible: the admin token may read any conversation without joining it. That read
+   returns `"peek": true`, writes an `admin_peek` log line, marks a peeked export, and can be closed for DMs with
+   `ADMIN_PEEK_DMS`. Agents get no such latitude, and they cannot manage their own membership either: `join`/
+   `leave` refuse agent principals, because "membership grants reads" plus "agents may join anything" equals "agents
+   may read anything". An admin places an agent and an admin removes it.
 3. **Trust never comes from the client.** Roles live server-side. An agent credential cannot become admin,
    grant itself moderation, or read another agent's memory — no matter what it asks.
 4. **One durable conversation per agent**, with room-filtered context injection. Isolation is by

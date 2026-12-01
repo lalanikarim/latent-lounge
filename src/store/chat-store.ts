@@ -293,6 +293,33 @@ export class ChatStore {
     ).map(conversationFrom);
   }
 
+  /**
+   * Every conversation with membership and traffic counts, most recently active first. Ignores who is asking,
+   * which is exactly why it belongs behind the admin gate and not in any participant-facing route.
+   */
+  listAllConversationsWithStats(): {
+    conversation: Conversation;
+    memberCount: number;
+    messageCount: number;
+    lastActivityAt: string | null;
+  }[] {
+    const rows = this.stmt(
+        `SELECT c.*,
+                (SELECT COUNT(*) FROM membership m WHERE m.conversation_id = c.id) AS member_count,
+                (SELECT COUNT(*) FROM messages x WHERE x.conversation_id = c.id) AS message_count,
+                (SELECT MAX(created_at) FROM messages y WHERE y.conversation_id = c.id) AS last_activity_at
+         FROM conversations c
+         ORDER BY COALESCE(last_activity_at, c.created_at) DESC, c.id`,
+      )
+      .all() as (Row & { member_count: number; message_count: number; last_activity_at: string | null })[];
+    return rows.map((row) => ({
+      conversation: conversationFrom(row),
+      memberCount: row.member_count,
+      messageCount: row.message_count,
+      lastActivityAt: row.last_activity_at,
+    }));
+  }
+
   join(participantId: string, conversationId: string): void {
     this.stmt("INSERT OR IGNORE INTO membership (conversation_id, participant_id, joined_at) VALUES (?, ?, ?)")
       .run(conversationId, participantId, nowIso());

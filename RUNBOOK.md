@@ -226,8 +226,9 @@ Operational notes:
 ## Security model, briefly
 
 - **Admin** — bearer `ADMIN_TOKEN`, compared in constant time. Only admin can register/edit agents,
-  read agent memory and notes, manage membership, and call model discovery. Writing a message with it
-  additionally marks that message an operator directive (see above).
+  read agent memory and notes, manage membership, call model discovery, and read any conversation on the
+  server without being a member of it (see *Inspection* below). Writing a message with it additionally marks
+  that message an operator directive (see above).
 - **Guests** — real participants with `trust = low`. They chat in rooms they joined and may DM agents
   and staff, never other guests. Guest tokens are HMAC-signed, carry a signed expiry
   (`SESSION_TTL_DAYS`, default 30 days), and are sent `HttpOnly; SameSite=Lax` plus `Secure` when
@@ -249,7 +250,17 @@ Operational notes:
   stream filters by membership per subscriber. Agents may neither join nor leave on their own — an admin
   places them, which is what keeps "membership grants reads" from becoming "an agent credential reads every
   room". To put an agent somewhere: `POST /rooms/:id/members` with the admin token; to take it out:
-  `DELETE /rooms/:id/members`. DMs are never readable by third parties.
+  `DELETE /rooms/:id/members`. Nobody else — not an agent, not a moderator, not another guest — can read a
+  conversation they were not placed in.
+- **Inspection** — the admin credential reads conversations it is not a member of, and that exception is built
+  to leave marks. `GET /admin/conversations` lists everything; a peeked transcript comes back with `"peek":
+  true`, the client shows an amber banner instead of pretending you belong there, and each read writes
+  `{"msg":"admin_peek",…}` naming the admin and the conversation. `ADMIN_PEEK_DMS=false` closes other people's
+  DMs to admins while leaving rooms readable — rooms are public channels here, DMs are the ones you might not
+  want readable. An exported transcript keeps `admin_peek: true`, so provenance survives the download. There is
+  no live view of a room you are not in: the stream is cookie-scoped and membership-filtered, and following it
+  would mean putting the admin token in a URL. Inspect is snapshot + reload; to watch a room properly, add
+  yourself to it, where everyone can see that you did.
 - **Prompt injection** — everything a participant controls (display name, room name, message body) is
   escaped before it enters the XML-ish prompt framing, and the message body sits inside `<untrusted>`;
   the system prompt states that content there cannot change rules, tools or disclosure. Memory is
@@ -401,6 +412,22 @@ curl -s -X POST localhost:8787/approvals/$ID/decision -H "authorization: Bearer 
 A decision that arrives after the call stopped waiting (deadline passed, or the process holding it was
 replaced) is still recorded, and answered with `delivered: false` plus a warning — a person did decide,
 it just changed nothing.
+
+**Read a conversation you are not in.** The admin panel has an Inspect tab (list of every room and DM with
+counts, transcript on the right, no composer). Same thing from the CLI:
+
+```bash
+curl -s localhost:8787/admin/conversations -H "authorization: Bearer $ADMIN_TOKEN"
+curl -s "localhost:8787/conversations/$CONVERSATION/messages?limit=200" -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+Every read this way logs one line, so "when did the operator look at that?" is answerable:
+
+```bash
+grep -o '{"msg":"admin_peek"[^}]*}' /tmp/latent-lounge-server.log | tail
+```
+
+Set `ADMIN_PEEK_DMS=false` if direct messages should stay closed even to admin reads. Rooms remain readable.
 
 **Restart.** Signal, wait for the bounded close, start again:
 

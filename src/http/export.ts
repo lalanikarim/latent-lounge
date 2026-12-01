@@ -12,6 +12,12 @@ export type ExportTarget = {
 export type ExportOptions = {
   /** Who asked, recorded in the file so an exported transcript is attributable. */
   exportedBy?: string | undefined;
+  /**
+   * The reader was not a member of this conversation. Recorded in the file itself, so a transcript that
+   * leaves this server carries how it was obtained — a DM export an admin peeked at must not be
+   * indistinguishable from one a participant exported.
+   */
+  adminPeek?: boolean | undefined;
   /** Injectable so tests are deterministic; defaults to now. */
   exportedAt?: Date;
 };
@@ -128,11 +134,15 @@ export function conversationMarkdown(target: ExportTarget, messages: readonly Me
     `participants: [${target.participants.map((p) => yamlString(`${p.displayName} (${p.kind})`)).join(", ")}]`,
     `exported: ${at.toISOString()}`,
     ...(options.exportedBy === undefined ? [] : [`exported_by: ${yamlString(options.exportedBy)}`]),
+    ...(options.adminPeek === true ? ["admin_peek: true"] : []),
     "---",
     "",
     `# ${heading}`,
     "",
     `*${kind} \`${target.conversation.id}\` · created ${stamp(target.conversation.createdAt)} · ${messages.length} message${messages.length === 1 ? "" : "s"}*`,
+    ...(options.adminPeek === true
+      ? ["", "> **Read by an admin who is not a member of this conversation.** The access is in the server log."]
+      : []),
     "",
   ];
 
