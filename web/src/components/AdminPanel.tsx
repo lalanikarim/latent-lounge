@@ -4,9 +4,14 @@ import type { Agent, AgentTokenRecord, ApprovalRecord, InspectedConversation, Me
 import { MessageItem } from "./MessageList.tsx";
 import { useSession } from "../state/session.tsx";
 
+/**
+ * Mirrors `KNOWN_MODEL_TOOLS` on the server (src/agent/tools.ts). The API rejects a policy name it does not know
+ * rather than granting it silently, so a stale list here is a missing checkbox — never a phantom permission.
+ */
 const TOOL_HINTS: Record<string, string> = {
   remember: "writes its own long-term notes",
   fetch_url: "reads one web page per call, guarded and audited",
+  say_in: "messages a person or speaks in a room on its own initiative, rate limited and audited",
 };
 
 /** Admin surfaces: LLM user management and their memory (SPEC §1, §5, §6). */
@@ -596,7 +601,7 @@ function AgentForm({
           <input className={inputClass} placeholder="UNSLOTH_API_KEY" value={value.apiKeyRef ?? ""} onChange={(event) => setValue({ ...value, apiKeyRef: event.target.value || null })} />
         </Field>
         <Field label="Tools">
-          {(["remember", "fetch_url"] as const).map((tool) => (
+          {(["remember", "fetch_url", "say_in"] as const).map((tool) => (
             <label className="flex items-center gap-2 py-1.5 text-sm" key={tool}>
               <input
                 type="checkbox"

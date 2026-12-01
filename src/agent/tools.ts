@@ -5,6 +5,7 @@
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { FETCH_TOOL } from "./fetch.ts";
+import { SPEAK_TOOL, type SpeakTools } from "./speak.ts";
 
 // Extension names below are recorded in each agent's durable snapshot (`"extensions":{"add":[…],"remove":[…]}`),
 // so an existing deployment selects them by string. Renaming here without rewriting those rows leaves an agent
@@ -16,7 +17,7 @@ export { FETCH_TOOL };
 
 /** Every tool an agent policy can name. Unknown names are rejected at the API rather than ignored,
  * so a typo cannot look like a granted permission. */
-export const KNOWN_MODEL_TOOLS = [REMEMBER_TOOL, FETCH_TOOL] as const;
+export const KNOWN_MODEL_TOOLS = [REMEMBER_TOOL, FETCH_TOOL, SPEAK_TOOL] as const;
 
 /** What a turn is about, so a note records where it came from. */
 export type TurnContext = {
@@ -90,6 +91,7 @@ export function createFetchExtension(fetchTool: ReturnType<typeof defineTool>) {
 
 export type MemoryTools = ReturnType<typeof createMemoryExtension>;
 export type FetchTools = ReturnType<typeof createFetchExtension>;
+export type { SpeakTools } from "./speak.ts";
 
 /**
  * What `configure()` should apply for one agent's stored tool policy. Without the policy the memory
@@ -104,6 +106,7 @@ export function toolPolicyFor(
   tools: MemoryTools,
   alwaysOn: readonly Parameters<typeof defineExtension>[0][] = [],
   fetch?: FetchTools,
+  speak?: SpeakTools,
 ) {
   const add = [...alwaysOn];
   const remove: Parameters<typeof defineExtension>[0][] = [];
@@ -122,6 +125,17 @@ export function toolPolicyFor(
       modelTools.push(fetch.fetchTool);
     } else {
       remove.push(fetch.extension);
+    }
+  }
+
+  // Same shape as fetch: granting `remember` must never grant the ability to speak unprompted, so this is a
+  // separate extension selected by its own policy name.
+  if (speak !== undefined) {
+    if (policy.includes(SPEAK_TOOL)) {
+      add.push(speak.extension);
+      modelTools.push(speak.speakTool);
+    } else {
+      remove.push(speak.extension);
     }
   }
 

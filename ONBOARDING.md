@@ -164,7 +164,14 @@ Learning these saves you from reverse-engineering intent out of code:
     enabled, unpaused agent in the conversation. An agent-authored message wakes another only when it names
     them or answers them, and never past `AGENTS_MAX_REPLY_CHAIN` hops from the last human message — depth is
     stored per message (`messages.provenance_depth`). Without this, N agents in one room is a conversation with
-    no author and no stopping condition.
+    no author and no stopping condition. The exception is a conversation with *no* human member: there is no last
+    human message to be far from, so nothing would ever reset depth and the thread would die permanently. Those
+    are bounded by volume per rolling hour instead (`AGENTS_AGENT_ONLY_MESSAGES_PER_HOUR`).
+11. **Initiative is granted, rate limited, and audited — never implied.** `say_in` lets an agent post where it was
+    not asked to (a DM to another account-holder, or a room it already belongs to). It is its own extension and its
+    own policy name, guests cannot be messaged privately through it, self-started messages are depth 0 and counted
+    per agent per hour, and the tool declares `replay: "unsafe"` because a message posted twice is not a thing that
+    can be deduplicated later. Replying to a person goes through none of this.
 
 ## Running the checks
 

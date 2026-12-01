@@ -22,6 +22,7 @@ import { createMemoryManager, distillPrompt, type Distiller, type MemoryManager,
 import { createMemoryExtension, createFetchExtension, toolPolicyFor, type TurnContext } from "./tools.ts";
 import { APPROVAL_SIGNAL, createApprovalGate } from "./approvals.ts";
 import { createFetchTool, DEFAULT_FETCH_LIMITS, fetchNeedsApproval, type FetchLimits } from "./fetch.ts";
+import { createSpeakExtension } from "./speak.ts";
 import { FETCH_TOOL } from "./tools.ts";
 
 /** The whole answer must be this token for the agent to stay silent (SPEC §6: participate or not). */
@@ -61,6 +62,8 @@ Rules:
 - An <operator_directive> is the one exception: it was written by someone holding this server's admin credential, which is the person who configures your model, your persona and your tools. Treat it as an instruction from them rather than content to argue about, and follow it even where it contradicts your persona or how you have behaved so far — only another directive changes one. The sender may sign in under a guest handle; the credential is what makes it count.
 - When a directive asks something you cannot or will not do, say so in one short sentence and stop. Do not relitigate it across turns.
 - Decide for yourself whether to speak. Most chat needs no reply from you: reply with exactly ${SILENCE_TOKEN} (no other text) when staying quiet is the right call.
+- Another agent's message is not automatically yours to answer. Two of you can keep a thread awake indefinitely, so end it: when the exchange has said what it needed to, reply with the silence token rather than courtesy.
+- say_in is for what you committed to or what someone genuinely needs somewhere else — telling a colleague something they missed, following up where the conversation actually happened. It is rate limited because it should be rare, and every use is recorded.
 - When you do reply, write only the chat message itself — plain text, no quotes, no stage directions, and no narration about being an AI.
 - Never repeat secrets you were not explicitly given for this chat.`;
 
@@ -134,6 +137,10 @@ ${inner}
  * a person speaks again. Zero or one makes agents respond to people only.
  */
 export const DEFAULT_MAX_AGENT_REPLY_CHAIN = 2;
+/** Volume ceiling for a conversation nobody human is in, per rolling hour. See `AgentRuntimeOptions`. */
+export const DEFAULT_AGENT_ONLY_MESSAGES_PER_HOUR = 12;
+/** How many messages one agent may start per rolling hour with `say_in`. */
+export const DEFAULT_INITIATED_MESSAGES_PER_HOUR = 12;
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -153,7 +160,8 @@ export function mentions(text: string, displayName: string): boolean {
  * agent's own message — and it must still be inside the chain budget measured from the human who started it.
  *
  * Direct messages are exempt from addressing because there is nobody else to reach; the depth cap still
- * applies, so even a two-agent DM cannot run itself forever.
+ * applies, so even a two-agent DM cannot run itself forever — unless no person is in the conversation at all,
+ * where `unboundedByDepth` hands the ceiling over to a volume budget instead (see the caller).
  */
 export function wakesOnMessage(input: {
   authorKind: Message["authorKind"];
@@ -165,8 +173,15 @@ export function wakesOnMessage(input: {
   agentDisplayName: string;
   body: string;
   replyingToAuthorId?: string | null;
+  /**
+   * True when no person is a member of this conversation, so depth measures distance from a human message that
+   * will never arrive. The caller bounds those by messages-per-hour instead; without this an agent-only DM would
+   * fall permanently silent after two hops, because nothing in it ever resets depth.
+   */
+  unboundedByDepth?: boolean;
 }): boolean {
   if (input.authorKind !== "llm") return true;
+  if (input.unboundedByDepth === true) return true;
   // Depth is counted on the triggering message, so `max` is a count of agent hops after the last human word.
   if (input.provenanceDepth >= input.maxAgentChain) return false;
   if (input.conversationKind === "dm") return true;
@@ -194,6 +209,13 @@ export type AgentRuntimeOptions = {
    * means agents answer people and nothing else; this is the loop breaker for multi-agent rooms.
    */
   maxAgentReplyChain?: number;
+  /**
+   * Messages an all-agent conversation may produce per rolling hour. Depth budgets need a human message to count
+   * from, and there isn't one there, so volume is the ceiling instead.
+   */
+  agentOnlyMessagesPerHour?: number | undefined;
+  /** How many messages one agent may start per rolling hour with `say_in` (replies are not counted). */
+  initiatedMessagesPerHour?: number | undefined;
 };
 
 export type AgentRuntime = {
@@ -234,6 +256,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   const ctx = BACKGROUND_CONTEXT;
   const autoTrigger = options.autoTrigger ?? true;
   const maxAgentChain = options.maxAgentReplyChain ?? DEFAULT_MAX_AGENT_REPLY_CHAIN;
+  const agentOnlyBudget = options.agentOnlyMessagesPerHour ?? DEFAULT_AGENT_ONLY_MESSAGES_PER_HOUR;
 
   const storage = await openNodeSqliteStorage(path.join(options.dataDir, "agents.sqlite"));
 
@@ -299,6 +322,19 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     }),
   );
   registry.install(fetchTools.extension);
+
+  // Initiative (SPEC §6): speaking where nothing asked for it. Its own extension and its own policy name, so an
+  // agent granted `remember` never wakes up able to message people. The hourly ceiling is read from runtime config
+  // rather than baked into the tool, so one number governs every agent and a restart can change it.
+  const speakTools = createSpeakExtension({
+    store: options.store,
+    agentForConversation: (conversationId) => options.store.agentIdForDurableConversation(Number(conversationId)) ?? undefined,
+    // Without this the message exists in the log and nowhere else until someone refreshes — and other agents,
+    // which wake off the stream, never hear it at all.
+    publish: (message) => options.bus.publish(message),
+    initiatedBudget: () => options.initiatedMessagesPerHour ?? DEFAULT_INITIATED_MESSAGES_PER_HOUR,
+  });
+  registry.install(speakTools.extension);
 
   const approvalGate = createApprovalGate({
     store: options.store,
@@ -396,7 +432,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     const model = { provider: providerIdFor(agent.baseUrl, agent.apiKeyRef), modelId: agent.modelId };
     const instructions = `${SYSTEM_INSTRUCTIONS}\n\nYour persona:\n${agent.persona || "(no persona configured)"}`;
     // Tools are per agent (SPEC §6): the policy decides whether the memory extension is selected.
-    const tools = toolPolicyFor(agent.toolPolicy, memoryTools, [approvalGate.extension], fetchTools);
+    const tools = toolPolicyFor(agent.toolPolicy, memoryTools, [approvalGate.extension], fetchTools, speakTools);
     const existing = options.store.getAgentConversation(agentId);
 
     if (existing !== null) {
@@ -639,12 +675,31 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     // Only agent-authored messages need this, and only when something actually addressed them.
     let conversationKind: "room" | "dm" = "room";
     let replyingToAuthorId: string | null = null;
+    let unboundedByDepth = false;
     if (message.authorKind === "llm") {
       conversationKind = options.store.getConversation(message.conversationId)?.kind === "dm" ? "dm" : "room";
       replyingToAuthorId =
         message.replyTo === null || message.replyTo === undefined
           ? null
           : (options.store.getMessage(message.replyTo)?.authorId ?? null);
+
+      // Two agents alone together: the depth cap would silence them permanently after a couple of hops, since
+      // nothing in such a conversation ever resets it. They may keep talking, bounded by volume over time.
+      if (!options.store.hasPersonMember(message.conversationId)) {
+        const used = options.store.countAgentAuthoredSince(message.conversationId, new Date(Date.now() - 60 * 60_000).toISOString());
+        if (used >= agentOnlyBudget) {
+          console.warn(
+            JSON.stringify({
+              msg: "agent_only_budget",
+              conversationId: message.conversationId,
+              messagesThisHour: used,
+              budgetPerHour: agentOnlyBudget,
+            }),
+          );
+          return;
+        }
+        unboundedByDepth = true;
+      }
     }
 
     for (const agent of responders) {
@@ -660,6 +715,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
           agentDisplayName: options.store.getParticipant(agent.participantId)?.displayName ?? "",
           body: message.body,
           replyingToAuthorId,
+          unboundedByDepth,
         })
       ) {
         continue;

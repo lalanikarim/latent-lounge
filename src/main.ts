@@ -66,6 +66,8 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
       allowPrivateNetwork: config.FETCH_ALLOW_PRIVATE_NETWORK,
     },
     maxAgentReplyChain: config.AGENTS_MAX_REPLY_CHAIN,
+    agentOnlyMessagesPerHour: config.AGENTS_AGENT_ONLY_MESSAGES_PER_HOUR,
+    initiatedMessagesPerHour: config.AGENTS_INITIATED_MESSAGES_PER_HOUR,
   });
 
   // Serve the compiled UI from the API origin when it has been built; otherwise run API-only and

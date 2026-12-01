@@ -102,8 +102,15 @@ describe("wake policy in the runtime", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const start = async (maxAgentReplyChain: number): Promise<void> => {
-    runtime = await createAgentRuntime({ store, bus, dataDir: dir, settings: { retry: { enabled: false } }, maxAgentReplyChain });
+  const start = async (maxAgentReplyChain: number, agentOnlyMessagesPerHour?: number): Promise<void> => {
+    runtime = await createAgentRuntime({
+      store,
+      bus,
+      dataDir: dir,
+      settings: { retry: { enabled: false } },
+      maxAgentReplyChain,
+      ...(agentOnlyMessagesPerHour !== undefined ? { agentOnlyMessagesPerHour } : {}),
+    });
   };
 
   /** Every queued turn has been attempted; failures are expected and irrelevant to what is asserted. */
@@ -149,18 +156,26 @@ describe("wake policy in the runtime", () => {
     expect(woke(vera.id, message.id)).toBe(false);
   });
 
-  it("keeps a two-agent direct message alive without names, up to the budget", async () => {
+  it("keeps a two-agent direct message alive without names, past the depth budget", async () => {
     await start(2);
     const dm = store.getOrCreateDm(vera.id, milo.id);
-    const first = store.postMessage({ conversationId: dm.id, authorId: milo.id, body: "no names here", provenanceDepth: 1 });
-    bus.publish(first);
-    await settle();
-    expect(woke(vera.id, first.id)).toBe(true);
-
-    const deep = store.postMessage({ conversationId: dm.id, authorId: milo.id, body: "still no names", provenanceDepth: 2 });
+    // Depth 9 would be dead anywhere a person could reset the chain. Nobody can here — no person is in the
+    // conversation — so that ceiling is handed over to the hourly volume budget below.
+    const deep = store.postMessage({ conversationId: dm.id, authorId: milo.id, body: "still no names", provenanceDepth: 9 });
     bus.publish(deep);
     await settle();
-    expect(woke(vera.id, deep.id)).toBe(false);
+    expect(woke(vera.id, deep.id)).toBe(true);
+  });
+
+  it("stops a two-agent direct message once its hourly volume is spent", async () => {
+    await start(2, 2);
+    const dm = store.getOrCreateDm(vera.id, milo.id);
+    // One agent-authored message already in the hour's window; the trigger makes two, which is the ceiling.
+    store.postMessage({ conversationId: dm.id, authorId: vera.id, body: "earlier", provenanceDepth: 0 });
+    const message = store.postMessage({ conversationId: dm.id, authorId: milo.id, body: "and now this", provenanceDepth: 3 });
+    bus.publish(message);
+    await settle();
+    expect(woke(vera.id, message.id)).toBe(false);
   });
 });
 
