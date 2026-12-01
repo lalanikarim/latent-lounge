@@ -372,6 +372,20 @@ A decision that arrives after the call stopped waiting (deadline passed, or the 
 replaced) is still recorded, and answered with `delivered: false` plus a warning — a person did decide,
 it just changed nothing.
 
+**Restart.** Signal, wait for the bounded close, start again:
+
+```bash
+kill -TERM "$(pgrep -f 'node --env-file-if-exists=.env src/mai[n].ts')"
+lsof -nP -iTCP:8787 -sTCP:LISTEN        # empty means the listener is gone
+nohup node --env-file-if-exists=.env src/main.ts >> /tmp/latent-lounge-server.log 2>&1 &
+```
+
+Two traps in that pattern, both learned the hard way. First: never run the selection and the start command
+in the same shell invocation — a wrapper whose command line spells out `src/main.ts` matches its own search
+and receives the signal instead of the server. The bracketed `mai[n]` stops pgrep from matching itself; the
+rest is on you. Second: do not infer which process is the server from pid order or recency, because pids
+wrap. Confirm with the listening socket.
+
 **Rotate the admin token.** Change `ADMIN_TOKEN` and restart. Old tokens stop working immediately.
 
 **Rotate the session secret.** Change `SESSION_SECRET` and restart; every guest must sign in again.
