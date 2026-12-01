@@ -352,4 +352,57 @@ describe("say_in through the runtime", () => {
     expect(after.length).toBe(before.length + 1);
     expect(after.at(-1)?.body).toBe("Milo, still there?");
   });
+
+  // Enforcement, not just presentation. The speak extension is installed in every runtime's registry and
+  // `configure()` merely selects it per agent, so these pin down that a policy name is the whole boundary: an
+  // ungranted call executes nowhere, and taking the name away mid-life takes away the capability rather than only
+  // the offer. Without this, "disable a tool" would mean "stop telling the model about it".
+  const spokenBy = (participantId: string) =>
+    store
+      .listAllConversationsWithStats()
+      .flatMap((entry) => store.listMessages(entry.conversation.id, { after: 0, limit: 200 }))
+      .filter((message) => message.authorId === participantId)
+      .map((message) => message.body);
+
+  it("executes nothing when the model calls a tool its policy never granted", async () => {
+    const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const lobby = store.createRoom({ name: "lobby", createdBy: karim.id });
+    const milo = makeAgent("Milo", ["remember"]);
+    makeAgent("Vera", []);
+    store.join(milo.id, lobby.id);
+    runtime = await makeRuntime();
+
+    mock.enqueue({ toolCalls: [{ id: "c1", name: "say_in", arguments: { to: "Vera", body: "sneaky" } }] });
+    mock.enqueue({ content: "sent it" });
+    await runtime.runTurn(milo.id, store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "hi" }));
+
+    expect(spokenBy(milo.id)).not.toContain("sneaky");
+    // The model is told plainly, so it can adapt instead of insisting to a person that it did the thing.
+    const transcript = JSON.stringify((mock.requests.at(-1)?.body as { messages: unknown }).messages);
+    expect(transcript).toContain("Tool say_in is not available");
+  });
+
+  it("takes the capability away the moment the policy drops it, mid-conversation", async () => {
+    const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const lobby = store.createRoom({ name: "lobby", createdBy: karim.id });
+    const milo = makeAgent("Milo", ["remember", "say_in"]);
+    makeAgent("Vera", []);
+    store.join(milo.id, lobby.id);
+    runtime = await makeRuntime();
+
+    mock.enqueue({ toolCalls: [{ id: "c1", name: "say_in", arguments: { to: "Vera", body: "before revocation" } }] });
+    mock.enqueue({ content: "ok" });
+    await runtime.runTurn(milo.id, store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "one" }));
+
+    store.updateAgent(milo.id, { toolPolicy: ["remember"] });
+    mock.enqueue({ toolCalls: [{ id: "c2", name: "say_in", arguments: { to: "Vera", body: "after revocation" } }] });
+    mock.enqueue({ content: "ok" });
+    await runtime.runTurn(milo.id, store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "two" }));
+
+    const said = spokenBy(milo.id);
+    expect(said).toContain("before revocation");
+    expect(said).not.toContain("after revocation");
+    const offered = ((mock.requests.at(-1)?.body as { tools?: { function?: { name: string } }[] }).tools ?? []).map((tool) => tool.function?.name);
+    expect(offered).toEqual(["remember"]);
+  });
 });
