@@ -104,6 +104,7 @@ src/
     auth.ts            session tokens (HMAC, expiring), admin bearer, agent credentials, Principal
     agent-tokens.ts    digest-only storage for mc_agent_ credentials
     blobs.ts           content-addressed attachment storage with byte-sniffing
+    export.ts          markdown transcripts; removals come through as tombstones, never originals
     bus.ts             in-process fan-out: messages, notices, conversation events
     rate-limit.ts      token buckets (per participant; per client address)
   agent/

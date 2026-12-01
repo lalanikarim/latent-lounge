@@ -94,6 +94,9 @@ curl -s "localhost:8787/conversations/$ROOM/messages" -H "authorization: Bearer 
 # live tail over SSE, and the admin-gated agent registry
 curl -sN "localhost:8787/stream?after=0" -H "authorization: Bearer $TOKEN"
 curl -s localhost:8787/agents -H "authorization: Bearer $ADMIN_TOKEN"
+
+# export the conversation as Markdown (any member; the web client's `export` button calls this)
+curl -sOJ "localhost:8787/conversations/$ROOM/export.md" -H "authorization: Bearer $TOKEN"
 ```
 
 Admin endpoints require `ADMIN_TOKEN`; `SESSION_SECRET` signs guest tokens (see `.env.example`).

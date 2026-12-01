@@ -53,6 +53,18 @@ export function createApiClient(options: ClientOptions = {}) {
     return (await response.json()) as T;
   }
 
+  /** Non-JSON body with the same auth as JSON calls. Returns the server's filename when it offered one. */
+  async function requestFile(path: string): Promise<{ body: string; filename: string | undefined }> {
+    // Cookie only, like other chat calls: the export is rendered for the session's own identity, and
+    // the admin bearer would resolve it to the admin participant instead.
+    const response = await fetch(`${base}${path}`, { credentials: "include" });
+    if (!response.ok) {
+      throw new ApiError(response.status, (await readError(response)) ?? `request failed (${response.status})`);
+    }
+    const disposition = response.headers.get("content-disposition") ?? "";
+    return { body: await response.text(), filename: /filename="?([^";]+)"?/.exec(disposition)?.[1] };
+  }
+
   return {
     health: () => request<{ ok: boolean; latestMessageId: number }>("/healthz"),
 
@@ -76,6 +88,11 @@ export function createApiClient(options: ClientOptions = {}) {
     conversations: async () => (await request<{ conversations: Conversation[] }>("/conversations")).conversations,
     messages: async (conversationId: string, after = 0) =>
       (await request<{ messages: Message[] }>(`/conversations/${conversationId}/messages?after=${after}`)).messages,
+    /** Markdown transcript of a conversation; the server picks the download filename. */
+    exportMarkdown: async (conversationId: string) => {
+      const { body, filename } = await requestFile(`/conversations/${conversationId}/export.md`);
+      return { markdown: body, filename };
+    },
     send: (conversationId: string, body: string, replyTo?: number, attachments?: string[]) =>
       request<{ message: Message }>("/messages", {
         method: "POST",
