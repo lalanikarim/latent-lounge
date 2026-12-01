@@ -10,7 +10,12 @@ import { defineExtension, defineSignal, hook, ToolTask } from "@earendil-works/p
 import { bool, obj, str } from "@earendil-works/pi-schema";
 import type { ChatStore, ToolCallRecord } from "../store/index.ts";
 
-/** The decision on one parked call. `note` is shown to the model when the call is refused. */
+/**
+ * The decision on one parked call. `note` is shown to the model when the call is refused.
+ *
+ * Signal and memo names here key durable records (a parked task's deadline memo among them), so they kept
+ * their original spelling through the rename like the other stored identifiers.
+ */
 export const APPROVAL_SIGNAL = defineSignal({
   name: "modelchat.approval",
   version: 1,

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ADMIN = "sequential-spike-admin-token";
-const dataDir = mkdtempSync(path.join(tmpdir(), "modelchat-seq-"));
+const dataDir = mkdtempSync(path.join(tmpdir(), "lounge-seq-"));
 
 function start(port) {
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(ROOT, "src/main.ts")], {

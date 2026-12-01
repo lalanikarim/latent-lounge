@@ -1,4 +1,4 @@
-// Shapes returned by the ModelChat HTTP API. Hand-mirrored from src/store/entities.ts: the client
+// Shapes returned by the Latent Lounge HTTP API. Hand-mirrored from src/store/entities.ts: the client
 // stays a separate deployable and must not import server code.
 
 /** An uploaded file referenced from a message. Bytes live on the server; the id is a content hash. */

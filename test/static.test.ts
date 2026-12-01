@@ -29,9 +29,9 @@ function buildApp(staticRoot: string | undefined) {
 }
 
 function fakeDist(): string {
-  const dist = mkdtempSync(path.join(tmpdir(), "modelchat-web-"));
+  const dist = mkdtempSync(path.join(tmpdir(), "lounge-web-"));
   mkdirSync(path.join(dist, "assets"), { recursive: true });
-  writeFileSync(path.join(dist, "index.html"), "<!doctype html><title>ModelChat</title><div id=root></div>");
+  writeFileSync(path.join(dist, "index.html"), "<!doctype html><title>Latent Lounge</title><div id=root></div>");
   writeFileSync(path.join(dist, "assets", "app.js"), "console.log('hello');");
   return dist;
 }

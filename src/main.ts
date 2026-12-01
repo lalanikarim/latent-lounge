@@ -47,7 +47,7 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
   // Without an explicit secret, guest sessions are only valid for this process lifetime.
   const sessionSecret = config.SESSION_SECRET ?? SessionTokens.generateSecret();
   if (config.SESSION_SECRET === undefined) {
-    console.warn("[modelchat] SESSION_SECRET unset — guest sessions end when this process exits");
+    console.warn("[latent-lounge] SESSION_SECRET unset — guest sessions end when this process exits");
   }
 
   // Agents answer messages published on the same bus the SSE stream reads from, and recover turns
@@ -108,7 +108,7 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
 
   console.log(
     JSON.stringify({
-      msg: "modelchat listening",
+      msg: "latent lounge listening",
       host: config.HOST,
       port,
       dataDir: config.DATA_DIR,

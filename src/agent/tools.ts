@@ -6,6 +6,8 @@ import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { FETCH_TOOL } from "./fetch.ts";
 
+// Extension names below are recorded in durable transcripts, so they survived the rename from ModelChat on
+// purpose; changing them is a data migration, not a find-and-replace. See CHAT_TURN_ENTRY in runtime.ts.
 export const MEMORY_EXTENSION = "modelchat-memory";
 export const REMEMBER_TOOL = "remember";
 export { FETCH_TOOL };

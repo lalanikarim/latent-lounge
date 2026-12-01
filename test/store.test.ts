@@ -320,7 +320,7 @@ describe("memory", () => {
 
 describe("durability across restarts", () => {
   it("reopens a file database with all state intact", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "modelchat-"));
+    const dir = mkdtempSync(path.join(tmpdir(), "lounge-"));
     const file = path.join(dir, "chat.sqlite");
     try {
       const dbOne = new DatabaseSync(file);

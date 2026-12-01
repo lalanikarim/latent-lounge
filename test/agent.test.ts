@@ -18,7 +18,7 @@ let runtime: AgentRuntime;
 let dir: string;
 
 beforeEach(async () => {
-  dir = mkdtempSync(path.join(tmpdir(), "modelchat-agent-"));
+  dir = mkdtempSync(path.join(tmpdir(), "lounge-agent-"));
   db = new DatabaseSync(":memory:");
   migrate(db);
   store = new ChatStore(db);

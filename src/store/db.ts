@@ -1,4 +1,4 @@
-// SQLite connection for ModelChat's chat domain, using Node's built-in driver (no native build).
+// SQLite connection for Latent Lounge's chat domain, using Node's built-in driver (no native build).
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import path from "node:path";

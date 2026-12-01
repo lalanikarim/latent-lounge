@@ -49,6 +49,13 @@ export default tseslint.config(
     },
   },
 
+  // Favicon build: mostly Node, but its rendering callback is serialized into a page and runs in Chromium,
+  // where `Image`, `document` and `btoa` are real. Declare both worlds for this file only.
+  {
+    files: ["scripts/build-favicon.mjs"],
+    languageOptions: { globals: { ...globals.node, ...globals.browser } },
+  },
+
   // Tests get the relaxed set: non-null assertions and loose fixtures are acceptable here.
   {
     files: ["test/**/*.ts", "web/test/**/*.{ts,tsx}"],

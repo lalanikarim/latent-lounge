@@ -250,7 +250,7 @@ describe("agent fetch policy over HTTP", () => {
       store,
       bus: new MessageBus(),
       tokens: new SessionTokens("test-session-secret-0123456789"),
-      config: { HOST: "127.0.0.1", PORT: 0, DATA_DIR: mkdtempSync(path.join(tmpdir(), "modelchat-fetch-cfg-")), LOG_LEVEL: "error", ADMIN_TOKEN: ADMIN } as never,
+      config: { HOST: "127.0.0.1", PORT: 0, DATA_DIR: mkdtempSync(path.join(tmpdir(), "lounge-fetch-cfg-")), LOG_LEVEL: "error", ADMIN_TOKEN: ADMIN } as never,
       adminParticipantId,
     });
     const admin = { authorization: `Bearer ${ADMIN}` };
@@ -293,7 +293,7 @@ describe("fetch inside a turn", () => {
   let dir: string;
 
   const makeRuntime = async (fetchOverrides: Partial<typeof local> = {}) => {
-    dir = mkdtempSync(path.join(tmpdir(), "modelchat-fetch-"));
+    dir = mkdtempSync(path.join(tmpdir(), "lounge-fetch-"));
     db = new DatabaseSync(":memory:");
     migrate(db);
     store = new ChatStore(db);

@@ -30,7 +30,12 @@ export const SILENCE_TOKEN = "NO_REPLY";
 /** How long one memory-rewriting model call may take before the pass is abandoned. */
 const MEMORY_TIMEOUT_MS = 45_000;
 
-/** Transcript entry kind for an injected chat turn; `data` carries its provenance durably. */
+/**
+ * Transcript entry kind for an injected chat turn; `data` carries its provenance durably.
+ *
+ * The string is storage, not branding: it lives inside rows of data/agents/agents.sqlite. Renaming it means
+ * migrating those records in the same change, or existing transcripts stop matching their own entry type.
+ */
 const CHAT_TURN_ENTRY = "modelchat.chat_turn";
 
 type TurnUsage = { input: number; output: number; total: number };

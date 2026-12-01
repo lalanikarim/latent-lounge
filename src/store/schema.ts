@@ -1,4 +1,4 @@
-// SQL schema and migrations for ModelChat's own state (chat domain + agent registry).
+// SQL schema and migrations for Latent Lounge's own state (chat domain + agent registry).
 //
 // Deliberate boundary: this database holds the CHAT domain only — participants, rooms/DMs,
 // messages, agent configs, memory documents. The durable agent runtime keeps its own state in

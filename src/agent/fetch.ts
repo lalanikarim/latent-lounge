@@ -227,7 +227,7 @@ async function follow(rawUrl: string, limits: FetchLimits, hops: number): Promis
         // The address was just validated; pin the connection to it and validate every re-resolution.
         lookup: policyLookup(limits),
         servername: net.isIP(url.hostname) === 0 ? url.hostname : undefined,
-        headers: { host: url.host, accept: "text/html,text/plain,application/json;q=0.9,*/*;q=0.1", "user-agent": "ModelChat/0.0 (fetch tool)" },
+        headers: { host: url.host, accept: "text/html,text/plain,application/json;q=0.9,*/*;q=0.1", "user-agent": "Latent Lounge/0.0 (fetch tool)" },
         timeout: limits.timeoutMs,
       },
       (res) => {

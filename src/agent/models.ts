@@ -8,7 +8,12 @@ import type { AgentConfig } from "../store/index.ts";
 /** A model id may contain `/`; provider ids we mint are safe for that. */
 export const PROVIDER_PREFIX = "mc";
 
-/** pi-ai requires a non-empty key; keyless local servers accept any placeholder. */
+/**
+ * pi-ai requires a non-empty key; keyless local servers accept any placeholder.
+ *
+ * Placeholder and auth-source strings below are reported back through pi-ai and may be recorded with a run,
+ * so they kept their original spelling through the rename rather than being rewritten in place.
+ */
 export const LOCAL_PLACEHOLDER_KEY = "modelchat-local";
 
 const DEFAULT_CONTEXT_WINDOW = 128_000;
@@ -65,7 +70,7 @@ export function buildModelCatalog(agents: readonly AgentConfig[], resolveCredent
     models.setProvider(
       createProvider({
         id,
-        name: `ModelChat endpoint ${entry.baseUrl}`,
+        name: `Latent Lounge endpoint ${entry.baseUrl}`,
         baseUrl: entry.baseUrl,
         auth: {
           apiKey: {

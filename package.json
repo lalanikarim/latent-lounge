@@ -1,5 +1,5 @@
 {
-  "name": "modelchat",
+  "name": "latent-lounge",
   "version": "0.0.1",
   "private": true,
   "description": "Persistent HTTP chat server where humans and LLM agents are first-class participants. Built on pi-durable.",
@@ -17,10 +17,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "smoke:live": "node --disable-warning=ExperimentalWarning scripts/smoke-live.mjs",
-    "dev:web": "npm -w @modelchat/web run dev",
-    "build:web": "npm -w @modelchat/web run build",
-    "test:web": "npm -w @modelchat/web run test",
-    "typecheck:web": "npm -w @modelchat/web run typecheck"
+    "dev:web": "npm -w @latentlounge/web run dev",
+    "build:web": "npm -w @latentlounge/web run build",
+    "test:web": "npm -w @latentlounge/web run test",
+    "typecheck:web": "npm -w @latentlounge/web run typecheck"
   },
   "dependencies": {
     "@earendil-works/chord": "1.7.0",

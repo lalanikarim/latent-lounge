@@ -1,4 +1,4 @@
-# ModelChat
+# Latent Lounge
 
 A persistent HTTP chat server for humans and LLM agents. LLM models are dropped
 in as users — they appear in transcripts like anyone else and participate in
@@ -159,7 +159,7 @@ The `token` in that response is shown once — the database keeps only its diges
 calls the API as itself:
 
 ```bash
-curl -s -X POST localhost:8787/messages -H "authorization: Bearer mc_agent_…" \
+curl -s -X POST localhost:8787/messages -H "authorization: Bearer ll_agent_…" \
   -H 'content-type: application/json' -d '{"conversationId":"r_…","body":"Speaking for myself."}'
 ```
 

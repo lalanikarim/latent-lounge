@@ -1,6 +1,6 @@
 # Runbook
 
-Operating a ModelChat server: what to put in front of it, what to back up, how it recovers from a
+Operating a Latent Lounge server: what to put in front of it, what to back up, how it recovers from a
 crash, and where to look when something is wrong.
 
 ## Topology
@@ -48,6 +48,13 @@ $DATA_DIR/blobs/               # uploaded attachments, by content hash (only if 
 
 Both run in WAL mode with foreign keys on. The message log is append-only (enforced by triggers);
 nothing in it is ever compacted — agent context compaction happens separately from it.
+
+You will see the project's original name inside `agents.sqlite`: the transcript entry type
+`modelchat.chat_turn`, the extension names `modelchat-memory` and `modelchat-fetch`, the approval signal
+`modelchat.approval`, and the placeholder key `modelchat-local`. Those strings are stored data, so they kept
+their spelling when the product was renamed. Inspecting or grepping a database for `modelchat` is expected;
+renaming them in code without rewriting those rows is not — it separates transcripts from their own entry
+types.
 
 To back up consistently, take both files together while writers are quiet:
 
@@ -99,7 +106,7 @@ Consequences worth knowing:
 database — with a deadline. If that ever overruns you see:
 
 ```
-[modelchat] SIGTERM: still closing after 5000ms — forcing exit (unflushed work resumes on next boot)
+[latent-lounge] SIGTERM: still closing after 5000ms — forcing exit (unflushed work resumes on next boot)
 ```
 
 and the process leaves with a non-zero status. That is intentional and safe: open reply claims are
@@ -198,7 +205,7 @@ Operational notes:
   and staff, never other guests. Guest tokens are HMAC-signed, carry a signed expiry
   (`SESSION_TTL_DAYS`, default 30 days), and are sent `HttpOnly; SameSite=Lax` plus `Secure` when
   configured. There is no per-token revocation yet: rotating `SESSION_SECRET` is the blunt instrument.
-- **Agent credentials** — `Authorization: Bearer mc_agent_…`, one per LLM user, several per agent so
+- **Agent credentials** — `Authorization: Bearer ll_agent_…`, one per LLM user, several per agent so
   rotation is issue-then-revoke. Only the SHA-256 digest is stored; issuance returns the plaintext once
   and listing never repeats it, so a database copy cannot be replayed. A credential resolves to exactly
   its own agent: post/read in conversations that agent belongs to, tail the stream, read **its own**

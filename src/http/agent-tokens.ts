@@ -5,7 +5,7 @@
 // logs say "an agent credential was used" without recording the credential.
 import { createHash, randomBytes } from "node:crypto";
 
-export const AGENT_TOKEN_PREFIX = "mc_agent_";
+export const AGENT_TOKEN_PREFIX = "ll_agent_";
 
 /** True for bearers that should be resolved as agent credentials rather than session tokens. */
 export function looksLikeAgentToken(bearer: string): boolean {

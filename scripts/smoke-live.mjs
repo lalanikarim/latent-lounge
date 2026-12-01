@@ -13,7 +13,7 @@ const apiKeyRef = process.env.MC_SMOKE_KEY ? "MC_SMOKE_KEY" : undefined;
 const withTool = process.env.MC_SMOKE_TOOL_CALLS === "1";
 if (!baseUrl || !modelId) throw new Error("set MC_SMOKE_BASE_URL and MC_SMOKE_MODEL");
 
-const dir = mkdtempSync(path.join(tmpdir(), "modelchat-smoke-"));
+const dir = mkdtempSync(path.join(tmpdir(), "lounge-smoke-"));
 if (apiKeyRef) process.env[apiKeyRef] = process.env.MC_SMOKE_KEY;
 
 // Same composition as production, on an ephemeral port in a throwaway data directory.

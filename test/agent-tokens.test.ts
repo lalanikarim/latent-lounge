@@ -61,7 +61,7 @@ describe("issuing credentials", () => {
     });
     expect(res.status).toBe(201);
     const issued = (await res.json()) as { token: string; label: string; lastUsedAt: string | null };
-    expect(issued.token.startsWith("mc_agent_")).toBe(true);
+    expect(issued.token.startsWith("ll_agent_")).toBe(true);
     expect(issued.label).toBe("primary runner");
 
     // Listing never gives the secret back.
@@ -75,7 +75,7 @@ describe("issuing credentials", () => {
     const hashes = (db.prepare("SELECT token_hash FROM agent_tokens").all() as { token_hash: string }[]).map((row) => row.token_hash);
     expect(hashes).toHaveLength(1);
     expect(hashes[0]).toBe(agentTokenHash(issued.token));
-    expect(hashes[0]).not.toContain("mc_agent_");
+    expect(hashes[0]).not.toContain("ll_agent_");
   });
 
   it("requires admin and a real agent", async () => {
@@ -212,7 +212,7 @@ describe("revocation and failure modes", () => {
   it("answers garbage and near-misses identically", async () => {
     const { app } = setup();
     const real = generateAgentToken().token;
-    for (const candidate of ["mc_agent_", "mc_agent_deadbeef", `${real}x`, "mc_agent_0".repeat(3)]) {
+    for (const candidate of ["ll_agent_", "ll_agent_deadbeef", `${real}x`, "ll_agent_0".repeat(3)]) {
       const res = await app.request("/session", { headers: bearer(candidate) });
       expect(res.status).toBe(401);
       expect(JSON.stringify(await res.json())).toContain("agent token");

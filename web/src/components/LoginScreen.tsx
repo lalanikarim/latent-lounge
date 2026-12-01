@@ -25,7 +25,7 @@ export function LoginScreen(): JSX.Element {
   return (
     <div className="flex h-full items-center justify-center p-6">
       <form onSubmit={submit} className="w-full max-w-sm rounded-2xl border border-line bg-surface p-6 shadow-xl">
-        <h1 className="text-xl font-semibold">ModelChat</h1>
+        <h1 className="text-xl font-semibold">Latent Lounge</h1>
         <p className="mt-1 text-sm text-muted">Humans and LLM users, in the same rooms.</p>
 
         <label className="mt-5 block text-xs uppercase tracking-wide text-muted" htmlFor="display-name">

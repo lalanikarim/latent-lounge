@@ -17,7 +17,7 @@ const SUBSCRIBERS = Number(process.env.SUBS ?? 50);
 const MESSAGES = Number(process.env.MESSAGES ?? 200);
 const STALL_ONE = process.env.STALL === "true";
 
-const dir = mkdtempSync(path.join(tmpdir(), "modelchat-fanout-"));
+const dir = mkdtempSync(path.join(tmpdir(), "lounge-fanout-"));
 const db = new DatabaseSync(path.join(dir, "chat.sqlite"));
 migrate(db);
 const store = new ChatStore(db);

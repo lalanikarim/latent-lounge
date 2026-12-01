@@ -24,7 +24,7 @@ let app: ReturnType<typeof createApp>;
 let adminId: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(path.join(tmpdir(), "modelchat-operator-"));
+  dir = mkdtempSync(path.join(tmpdir(), "lounge-operator-"));
   db = new DatabaseSync(":memory:");
   migrate(db);
   store = new ChatStore(db);
@@ -52,7 +52,7 @@ async function signIn(displayName: string): Promise<{ id: string; post: (p: stri
     body: JSON.stringify({ displayName }),
   });
   const token = ((await res.json()) as { token: string }).token;
-  const cookie = `mc_session=${token}`;
+  const cookie = `ll_session=${token}`;
   const me = ((await (await app.request("/session", { headers: { cookie } })).json()) as {
     participant: { id: string };
   }).participant;
@@ -157,7 +157,7 @@ describe("operator authority at the HTTP boundary", () => {
   async function cookieFor(participantId: string): Promise<string> {
     // Re-signing is cheaper than threading the session object through; tokens are stateless by design.
     const tokens = new SessionTokens(SECRET);
-    return `mc_session=${tokens.sign(participantId)}`;
+    return `ll_session=${tokens.sign(participantId)}`;
   }
 });
 

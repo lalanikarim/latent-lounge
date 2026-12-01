@@ -15,7 +15,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT_A = 8851;
 const PORT_B = 8852;
 const ADMIN = "failover-spike-admin-token";
-const dataDir = mkdtempSync(path.join(tmpdir(), "modelchat-failover-"));
+const dataDir = mkdtempSync(path.join(tmpdir(), "lounge-failover-"));
 
 function start(port, sink) {
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(ROOT, "src/main.ts")], {
