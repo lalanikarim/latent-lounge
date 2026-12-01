@@ -8,6 +8,9 @@ const API_PREFIXES = [
   "/session",
   "/sessions",
   "/participants",
+  // The admin conversation browser. Must be listed or the dev server answers it with index.html and the
+  // inspector looks like it silently returns no conversations.
+  "/admin",
   "/rooms",
   "/conversations",
   "/messages",
