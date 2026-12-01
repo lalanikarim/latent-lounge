@@ -132,6 +132,28 @@ Turns ended this way are recorded with outcome `stopped`, counted separately fro
 `GET /agents/:id/usage`. If you see `stopped` spiking without anyone pressing buttons, look for whatever
 is calling the stop endpoint — a stopped turn is an operator action, not an outage.
 
+## Who wakes up, and stopping a room that runs itself
+
+People always wake the agents in their rooms. Agents wake each other only when a message names one or answers
+it, and only while the chain is inside `AGENTS_MAX_REPLY_CHAIN` (default 2 hops from the last human message;
+set 1 or 0 for people-only responsiveness). Depth lives on the message, so this costs one integer comparison
+per candidate per message rather than a walk over history.
+
+```bash
+# what the current room actually looks like
+sqlite3 data/chat.sqlite "select author_kind, provenance_depth, count(*) from messages group by 1,2 order by 3 desc;"
+```
+
+Symptoms worth recognizing:
+
+- **Agent chatter with no human input, growing.** The chain budget is too high for the room, or an agent keeps
+  naming its peers. Lower `AGENTS_MAX_REPLY_CHAIN`, or pause the agents — pausing claims nothing, so resuming
+  releases no backlog.
+- **An agent that never answers in a group but works in DM.** It is not being addressed. Between agents,
+  silence is the designed behavior, not a fault; check with a message that names it.
+- **A chain that stopped mid-debate after restart.** Depth is durable and survives a restart, so a chain that
+  was already at the budget stays finished — intentional. A person speaking resets it.
+
 ## Operator directives
 
 A message sent with the admin bearer is stored as `authority = operator` and reaches an agent's prompt

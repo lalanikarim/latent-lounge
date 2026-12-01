@@ -18,6 +18,7 @@ const message = (over: Partial<Message> = {}): Message => ({
   body: "hello",
   replyTo: null,
   authority: "participant",
+  provenanceDepth: 0,
   removal: null,
   attachments: [],
   createdAt: new Date().toISOString(),

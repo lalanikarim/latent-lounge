@@ -122,6 +122,51 @@ ${inner}
   return input.memoryBlock === "" ? frame : `${input.memoryBlock}\n\n${frame}`;
 }
 
+/**
+ * How many consecutive agent-authored hops one human message may set off. Two means a person says
+ * something, an agent answers, a second agent may push back on that answer, and the thread stops there until
+ * a person speaks again. Zero or one makes agents respond to people only.
+ */
+export const DEFAULT_MAX_AGENT_REPLY_CHAIN = 2;
+
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** True when the text names a participant — bare name or `@name`, word-bounded so Vera ≠ veracious. */
+export function mentions(text: string, displayName: string): boolean {
+  const name = displayName.trim();
+  if (name === "") return false;
+  return new RegExp(`(^|[^\\p{L}\\p{N}_])${escapeRegExp(name)}($|[^\\p{L}\\p{N}_])`, "iu").test(text);
+}
+
+/**
+ * Should this agent wake for this message at all?
+ *
+ * People always reach agents. Agent-authored messages are different: with three agents in one room, every
+ * reply is addressed to no one in particular and wakes everyone, which is a conversation that never ends and
+ * a token bill with no author. So between agents a message must be *addressed* — named, or answering this
+ * agent's own message — and it must still be inside the chain budget measured from the human who started it.
+ *
+ * Direct messages are exempt from addressing because there is nobody else to reach; the depth cap still
+ * applies, so even a two-agent DM cannot run itself forever.
+ */
+export function wakesOnMessage(input: {
+  authorKind: Message["authorKind"];
+  conversationKind: "room" | "dm";
+  /** Depth of the message being considered; a person's message is always 0. */
+  provenanceDepth: number;
+  maxAgentChain: number;
+  agentId: string;
+  agentDisplayName: string;
+  body: string;
+  replyingToAuthorId?: string | null;
+}): boolean {
+  if (input.authorKind !== "llm") return true;
+  // Depth is counted on the triggering message, so `max` is a count of agent hops after the last human word.
+  if (input.provenanceDepth >= input.maxAgentChain) return false;
+  if (input.conversationKind === "dm") return true;
+  return input.replyingToAuthorId === input.agentId || mentions(input.body, input.agentDisplayName);
+}
+
 export type AgentRuntimeOptions = {
   store: ChatStore;
   bus: MessageBus;
@@ -138,6 +183,11 @@ export type AgentRuntimeOptions = {
   approvals?: { requireFor?: readonly string[]; timeoutMs?: number };
   /** Web fetch limits; anything unset keeps the safe default (no private networks). */
   fetch?: Partial<FetchLimits>;
+  /**
+   * Consecutive agent hops one human message may set off (`DEFAULT_MAX_AGENT_REPLY_CHAIN` if unset). 0 or 1
+   * means agents answer people and nothing else; this is the loop breaker for multi-agent rooms.
+   */
+  maxAgentReplyChain?: number;
 };
 
 export type AgentRuntime = {
@@ -177,6 +227,7 @@ export type AgentRuntime = {
 export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<AgentRuntime> {
   const ctx = BACKGROUND_CONTEXT;
   const autoTrigger = options.autoTrigger ?? true;
+  const maxAgentChain = options.maxAgentReplyChain ?? DEFAULT_MAX_AGENT_REPLY_CHAIN;
 
   const storage = await openNodeSqliteStorage(path.join(options.dataDir, "agents.sqlite"));
 
@@ -518,6 +569,9 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
         conversationId: trigger.conversationId,
         authorId: agentId,
         body: answer.text,
+        // Provenance travels: an agent answering a person sits at depth 1, and each further agent hop adds
+        // one, so the chain budget is a comparison rather than a walk over history.
+        provenanceDepth: trigger.provenanceDepth + 1,
       });
       record("replied", answer.usage);
       options.store.completeAgentReply(agentId, trigger.id, posted.id);
@@ -573,7 +627,37 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   };
 
   const handle = (message: Message): void => {
-    for (const agent of options.store.respondersFor(message.conversationId, message.authorId ?? "")) {
+    const responders = options.store.respondersFor(message.conversationId, message.authorId ?? "");
+    if (responders.length === 0) return;
+
+    // Only agent-authored messages need this, and only when something actually addressed them.
+    let conversationKind: "room" | "dm" = "room";
+    let replyingToAuthorId: string | null = null;
+    if (message.authorKind === "llm") {
+      conversationKind = options.store.getConversation(message.conversationId)?.kind === "dm" ? "dm" : "room";
+      replyingToAuthorId =
+        message.replyTo === null || message.replyTo === undefined
+          ? null
+          : (options.store.getMessage(message.replyTo)?.authorId ?? null);
+    }
+
+    for (const agent of responders) {
+      if (
+        !wakesOnMessage({
+          authorKind: message.authorKind,
+          conversationKind,
+          provenanceDepth: message.provenanceDepth,
+          maxAgentChain,
+          agentId: agent.participantId,
+          // Resolved only for agent-authored messages that survived the depth check: `respondersFor`
+          // returns agent configuration, and a display name lives on the participant row.
+          agentDisplayName: options.store.getParticipant(agent.participantId)?.displayName ?? "",
+          body: message.body,
+          replyingToAuthorId,
+        })
+      ) {
+        continue;
+      }
       // Open the obligation here rather than when the turn starts. Accepting a message is a promise that
       // each responder will see it, and that promise has to be on disk before the response returns —
       // otherwise triggers queued in memory vanish with the process, silently. Recovery reads these rows.

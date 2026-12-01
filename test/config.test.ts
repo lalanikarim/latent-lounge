@@ -25,6 +25,14 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ PORT: "70000" })).toThrow(/PORT/);
   });
 
+  it("defaults the agent reply chain to two hops and accepts a tighter budget", () => {
+    expect(loadConfig({}).AGENTS_MAX_REPLY_CHAIN).toBe(2);
+    // Zero is meaningful, not an error: it means agents answer people and nothing else.
+    expect(loadConfig({ AGENTS_MAX_REPLY_CHAIN: "0" }).AGENTS_MAX_REPLY_CHAIN).toBe(0);
+    expect(() => loadConfig({ AGENTS_MAX_REPLY_CHAIN: "-1" })).toThrow(/AGENTS_MAX_REPLY_CHAIN/);
+    expect(() => loadConfig({ AGENTS_MAX_REPLY_CHAIN: "500" })).toThrow(/AGENTS_MAX_REPLY_CHAIN/);
+  });
+
   it("rejects a short admin token", () => {
     expect(() => loadConfig({ ADMIN_TOKEN: "too-short" })).toThrow(/ADMIN_TOKEN/);
   });

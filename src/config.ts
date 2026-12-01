@@ -53,6 +53,12 @@ const EnvSchema = z.object({
    * refuses the call — this only decides how long a parked call can hold its agent's queue.
    */
   APPROVAL_TIMEOUT_MINUTES: z.coerce.number().int().min(1).max(7 * 24 * 60).default(60),
+  /**
+   * Consecutive agent-authored hops one human message may set off. Two lets an agent answer a person and one
+   * other agent push back, then stop. Set to 1 (or 0) for agents that respond to people only — with several
+   * agents in a room this is the difference between a discussion and a conversation with no author.
+   */
+  AGENTS_MAX_REPLY_CHAIN: z.coerce.number().int().min(0).max(10).default(2),
   /** Largest attachment the server will accept. Upload bodies are exempt from MAX_BODY_BYTES, which is sized for JSON. */
   ATTACHMENT_MAX_BYTES: z.coerce.number().int().min(1024).max(25 * 1_048_576).default(5 * 1_048_576),
   /** How many files one message may carry. */

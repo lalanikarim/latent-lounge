@@ -113,6 +113,7 @@ function messageFrom(row: Row): Message {
     // Guarded rather than assumed present: a row read from a database that has not run migration v12 yet
     // must still parse, and 'participant' is the only safe reading of an unmarked message.
     authority: row.authority === null || row.authority === undefined ? "participant" : text(row.authority),
+    provenanceDepth: numOrNull(row.provenance_depth) ?? 0,
     removal: null,
     attachments: [],
     createdAt: text(row.created_at),
@@ -344,6 +345,8 @@ export class ChatStore {
      * about its own authority — routes derive it from the principal, so a participant cannot ask for it.
      */
     authority?: Message["authority"];
+    /** Agent hops from the human message behind this one; 0 unless an agent is answering an agent. */
+    provenanceDepth?: number;
     /** Attachment ids previously uploaded by this participant; each may serve exactly one message. */
     attachments?: readonly string[];
   }): Message {
@@ -358,8 +361,8 @@ export class ChatStore {
       throw new StoreError("forbidden", `${input.authorId} is muted in ${input.conversationId}`);
     }
     const created = this.stmt(
-        `INSERT INTO messages (conversation_id, author_id, author_kind, author_name, body, reply_to, authority, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (conversation_id, author_id, author_kind, author_name, body, reply_to, authority, provenance_depth, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.conversationId,
@@ -369,6 +372,7 @@ export class ChatStore {
         input.body,
         input.replyTo ?? null,
         input.authority ?? "participant",
+        input.provenanceDepth ?? 0,
         nowIso(),
       );
     const messageId = Number(created.lastInsertRowid);

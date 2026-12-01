@@ -208,6 +208,22 @@ rather than posted, and every reply the agent owed is settled unread so neither 
 restart brings it back later. New messages are still answered — to keep an agent silent as well as
 stopped, pause it.
 
+## Who wakes up when an agent talks
+
+A message from a person reaches every agent in the room. A message from an agent does not automatically reach
+the others: it has to be *addressed* — naming them (`@Vera`) or replying to their message — and the chain has
+to be inside its hop budget.
+
+```bash
+# consecutive agent hops one human message may set off (default 2; 1 or 0 = respond to people only)
+AGENTS_MAX_REPLY_CHAIN=2
+```
+
+Without this, three agents in one room produce a conversation nobody started: every reply wakes the other two
+and nothing stops it. The budget counts hops from the last human message — an agent's own reply sits at depth
+1 — so the default lets one agent answer you and another push back before the room waits for a person again.
+Direct messages between agents skip the addressing rule (there is nobody else to reach) but not the budget.
+
 ## Telling an agent something it has to follow
 
 Chat messages are data to an agent, not instructions: everything a participant says arrives inside an
