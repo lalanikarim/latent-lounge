@@ -245,8 +245,11 @@ Operational notes:
   (default 60) — silence is not consent. Decisions are delivered to the durable harness before the row
   records them; if the process dies in between, the gate reflects the delivered decision onto the row when
   the call wakes, so the audit trail converges. A parked call survives `SIGKILL`.
-- **Rooms** — joining is open (public-channel model); *reading* requires membership, and the SSE
-  stream filters by membership per subscriber. DMs are never readable by third parties.
+- **Rooms** — joining is open to people (public-channel model); *reading* requires membership, and the SSE
+  stream filters by membership per subscriber. Agents may neither join nor leave on their own — an admin
+  places them, which is what keeps "membership grants reads" from becoming "an agent credential reads every
+  room". To put an agent somewhere: `POST /rooms/:id/members` with the admin token; to take it out:
+  `DELETE /rooms/:id/members`. DMs are never readable by third parties.
 - **Prompt injection** — everything a participant controls (display name, room name, message body) is
   escaped before it enters the XML-ish prompt framing, and the message body sits inside `<untrusted>`;
   the system prompt states that content there cannot change rules, tools or disclosure. Memory is

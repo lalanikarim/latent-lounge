@@ -241,6 +241,54 @@ describe("credential hygiene", () => {
   });
 });
 
+describe("membership is not self-service for agents", () => {
+  it("refuses an agent that tries to join a room it was never placed in", async () => {
+    const { app, store, agentId } = setup();
+    const token = await issue(app, agentId);
+    const guest = await guestToken(app, "Karim");
+    const created = (await (
+      await app.request("/rooms", { method: "POST", headers: { ...json, ...bearer(guest) }, body: JSON.stringify({ name: "unlisted" }) })
+    ).json()) as { room: { id: string } };
+
+    const res = await app.request(`/rooms/${created.room.id}/join`, { method: "POST", headers: bearer(token) });
+    expect(res.status).toBe(403);
+    // The point of the refusal: membership is what unlocks reads, so this is a read-boundary claim.
+    expect(store.membersOf(created.room.id).map((p) => p.id)).not.toContain(agentId);
+    expect((await app.request(`/conversations/${created.room.id}/messages`, { headers: bearer(token) })).status).toBe(403);
+  });
+
+  it("refuses an agent walking itself out of a room, and still lets admins move it", async () => {
+    const { app, store, agentId, roomId } = setup();
+    const token = await issue(app, agentId);
+
+    expect((await app.request(`/rooms/${roomId}/leave`, { method: "POST", headers: bearer(token) })).status).toBe(403);
+    expect(store.membersOf(roomId).map((p) => p.id)).toContain(agentId);
+
+    // Admin placement stays the supported path in both directions.
+    const other = (await (
+      await app.request("/rooms", { method: "POST", headers: { ...json, ...bearer(ADMIN_TOKEN) }, body: JSON.stringify({ name: "second" }) })
+    ).json()) as { room: { id: string } };
+    const added = await app.request(`/rooms/${other.room.id}/members`, {
+      method: "POST",
+      headers: { ...json, ...bearer(ADMIN_TOKEN) },
+      body: JSON.stringify({ participantId: agentId }),
+    });
+    expect(added.status).toBe(201);
+    expect(store.membersOf(other.room.id).map((p) => p.id)).toContain(agentId);
+  });
+
+  it("leaves people free to join and leave on their own", async () => {
+    const { app, store, roomId } = setup();
+    const guest = await guestToken(app, "Karim");
+    const id = (await sessionOf(app, guest)).participant.id;
+
+    expect((await app.request(`/rooms/${roomId}/join`, { method: "POST", headers: bearer(guest) })).status).toBe(200);
+    expect(store.membersOf(roomId).map((p) => p.id)).toContain(id);
+    expect((await app.request(`/rooms/${roomId}/leave`, { method: "POST", headers: bearer(guest) })).status).toBe(200);
+    expect(store.membersOf(roomId).map((p) => p.id)).not.toContain(id);
+  });
+});
+
 /** Session lookup helper. */
 async function sessionOf(app: Hono, token: string): Promise<{ participant: { id: string } }> {
   return (await (await app.request("/session", { headers: bearer(token) })).json()) as { participant: { id: string } };
