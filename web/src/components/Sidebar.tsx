@@ -134,7 +134,7 @@ export function Sidebar({
               title={`Open a direct message with ${person.displayName}`}
               className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-1 text-left text-xs text-muted hover:bg-surface-raised hover:text-ink"
             >
-              <span className="truncate">message {person.displayName}</span>
+              <span className="truncate">{person.displayName}</span>
               <AuthorBadge kind={person.kind} />
             </button>
           ))}
