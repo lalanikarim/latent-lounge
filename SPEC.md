@@ -283,6 +283,25 @@ Replying is not initiative. `say_in` lets an agent post where nothing asked it t
 - Ambiguous names are refused rather than guessed, and the refusal lists the ids: a server with two rooms called
   `lobby` should not have an agent picking one for you.
 
+### What an agent believes it can do
+
+Capabilities are **state, rendered fresh every turn**, never something recalled. The tool schema carries what is
+granted; the system prompt states it in words only when the policy actually grants it — an agent told about a tool it
+does not have is being lied to, and one that has a tool and reads nothing about it will conclude, correctly from its
+evidence, that it cannot message anybody. The rules add the epistemic half: what you can do is the tools attached to
+this request, not ones you remember having or were promised elsewhere.
+
+That matters because an agent's own history outvotes a schema. Ten turns of "I have no DM channel" is what a model
+introspects when asked whether it can send one — which is why granting a tool and then asking about it produces a
+confident denial. History cannot be corrected (the log is append-only) and memory must not be written from outside:
+`<your_memory>` is the agent's recollection, and if an operator can plant facts there then "the agent believed X"
+stops being auditable, since learned and planted become indistinguishable. Operators already have a truthful channel
+with attribution — directives.
+
+A call at a tool outside policy executes nothing: selection happens per turn, so removing a name removes the
+capability rather than only the offer. The attempt is still recorded, in `tool_calls` with outcome `blocked` and no
+approval state, because hooks see only an agent's selected tools and would otherwise leave no trace at all.
+
 ## 7. Architecture
 
 - **Stack**: Node ≥ 22.19 · TypeScript (strict) · Zod schemas · pi-durable ·

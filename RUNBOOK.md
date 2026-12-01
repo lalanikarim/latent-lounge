@@ -55,7 +55,7 @@ the product's name, which took a data migration to arrange:
 | String | Where it lands | Volume |
 | --- | --- | --- |
 | `latentlounge.chat_turn` | `entries.record`, the `kind` of each injected chat turn (provenance lives in its `data`) | one row per handled turn, forever |
-| `latentlounge-memory`, `latentlounge-fetch`, `latentlounge-speak`, `latentlounge-approvals` | `document_revisions.content`, inside each agent's `pi.agent` snapshot: `"extensions":{"add":[…],"remove":[…]}` | one base revision per agent |
+| `latentlounge-memory`, `latentlounge-fetch`, `latentlounge-speak`, `latentlounge-audit`, `latentlounge-approvals` | `document_revisions.content`, inside each agent's `pi.agent` snapshot: `"extensions":{"add":[…],"remove":[…]}` | one base revision per agent |
 | `ll_<hash>` provider ids | the model block of every assistant entry **and** of `pi.agent`; also part of pi-ai's `provider/modelId` registry keys. Derived from `baseUrl\|apiKeyRef`, prefix in `src/agent/models.ts` | one per distinct endpoint+credential pair |
 
 A deployment older than those names still holds `modelchat.*` and `mc_<hash>` rows. Bring it forward like this:
@@ -457,6 +457,22 @@ its inventory as one. Check the grant (`select tool_policy from agents where par
 behaviorally with a directive that names the tool — *"use your say_in tool right now to send X the word PING"* — and
 look for the row in `tool_calls`. A named instruction is also what an agent needs the first time: the capability sits
 in the schema, and a direct order is what makes it get used.
+
+**See what an agent reached for and did not have.** Calling a tool outside its policy does nothing — the harness
+refuses it and the model is told — but the attempt is written to the same audit table, because "it tried to message
+someone it isn't allowed to" is exactly what an operator wants to see. These rows have no task behind them, so they
+carry a derived `refusal:…` id, outcome `blocked`, and no approval state (nobody was asked):
+
+```bash
+sqlite3 -header -column data/chat.sqlite \
+  "select p.display_name as agent, t.tool_name, substr(t.arguments_json,1,60) as attempted, t.requested_at
+     from tool_calls t join participants p on p.id = t.agent_id
+    where t.task_id like 'refusal:%' order by t.id desc limit 20;"
+```
+
+Each line is also logged as `{"msg":"tool_refused",…}`. A row here is not a fault — an agent testing whether a door
+is open, finding it shut and saying so is the behavior working. It is worth reading when you revoke a tool and want
+to know whether the agent noticed, or when one keeps insisting it did something it never could.
 
 **Read a conversation you are not in.** The admin panel has an Inspect tab (list of every room and DM with
 counts, transcript on the right, no composer). Same thing from the CLI:

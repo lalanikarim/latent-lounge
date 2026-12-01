@@ -1242,6 +1242,45 @@ export class ChatStore {
     return this.getToolCallByTask(taskId);
   }
 
+  /**
+   * A model asked for a tool this agent does not have, and the platform refused before anything ran. There is no
+   * task behind these rows — hence the derived id: the same attempt seen again (a turn replayed after a crash)
+   * lands one record rather than two. `blocked` because the platform stopped it, with the approval columns left
+   * empty because no human was consulted; that distinction is what makes "denied by you" and "never had it"
+   * separable in an audit.
+   */
+  recordToolRefusal(input: {
+    agentId: string;
+    /** What makes this attempt unique — see the caller; it embeds the entry and position the call was read from. */
+    attemptKey: string;
+    conversationId: string | null;
+    triggerMessage: number | null;
+    toolName: string;
+    argumentsJson: string;
+    argumentsHash: string;
+  }): void {
+    const taskId = `refusal:${input.attemptKey}:${input.toolName}`;
+    const now = nowIso();
+    this.stmt(
+        `INSERT INTO tool_calls (task_id, agent_id, conversation_id, trigger_message, tool_name, arguments_json, arguments_hash,
+                                 requires_approval, approval_state, outcome, requested_at, completed_at, decision_note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, 'blocked', ?, ?, ?)
+         ON CONFLICT(task_id) DO NOTHING`,
+      )
+      .run(
+        taskId,
+        input.agentId,
+        input.conversationId,
+        input.triggerMessage,
+        input.toolName,
+        input.argumentsJson,
+        input.argumentsHash,
+        now,
+        now,
+        "not in this agent's tool policy",
+      );
+  }
+
   /** Tool calls, newest first. `state` filters the approval queue; `agentId` narrows to one agent. */
   listToolCalls(options: { state?: "pending" | "decided" | "all"; agentId?: string; limit?: number } = {}): ToolCallRecord[] {
     const conditions: string[] = [];

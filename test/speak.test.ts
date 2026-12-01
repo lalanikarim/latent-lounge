@@ -307,6 +307,8 @@ describe("say_in through the runtime", () => {
     const systemPrompt = (mock.requests.at(-1)?.body as { messages?: { content?: string }[] }).messages?.[0]?.content ?? "";
     const prompt = String(systemPrompt);
     expect(prompt).not.toContain("a tool named say_in");
+    // Every agent gets the same rule about where capability comes from, granted tools or not.
+    expect(prompt).toContain("the tools attached to this request");
   });
 
   it("names say_in in the prompt when the policy grants it", async () => {
@@ -380,6 +382,46 @@ describe("say_in through the runtime", () => {
     // The model is told plainly, so it can adapt instead of insisting to a person that it did the thing.
     const transcript = JSON.stringify((mock.requests.at(-1)?.body as { messages: unknown }).messages);
     expect(transcript).toContain("Tool say_in is not available");
+  });
+
+  it("audits each attempt at a tool the agent does not have, and none for one it does", async () => {
+    const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const lobby = store.createRoom({ name: "lobby", createdBy: karim.id });
+    const milo = makeAgent("Milo", ["remember"]);
+    makeAgent("Vera", []);
+    store.join(milo.id, lobby.id);
+    runtime = await makeRuntime();
+
+    mock.enqueue({
+      toolCalls: [
+        { id: "c1", name: "say_in", arguments: { to: "Vera", body: "sneaky" } },
+        { id: "c2", name: "fetch_url", arguments: { url: "https://example.com" } },
+      ],
+    });
+    mock.enqueue({ content: "done" });
+    await runtime.runTurn(milo.id, store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "hi" }));
+
+    const refusals = store.listToolCalls({ agentId: milo.id }).filter((call) => call.taskId.startsWith("refusal:"));
+    expect(refusals.map((call) => call.toolName).sort()).toEqual(["fetch_url", "say_in"]);
+    for (const refusal of refusals) {
+      expect(refusal.outcome).toBe("blocked");
+      // No human was consulted, so these must not surface in the approval queue.
+      expect(refusal.approvalState).toBeNull();
+      expect(refusal.requiresApproval).toBe(false);
+      expect(refusal.decisionNote).toContain("tool policy");
+    }
+
+    // A granted call is audited by the gate under its real task id; the refusal path stays out of it.
+    store.updateAgent(milo.id, { toolPolicy: ["remember", "say_in"] });
+    mock.enqueue({ toolCalls: [{ id: "c3", name: "say_in", arguments: { to: "Vera", body: "legitimate" } }] });
+    mock.enqueue({ content: "ok" });
+    await runtime.runTurn(milo.id, store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "again" }));
+
+    const afterGrant = store.listToolCalls({ agentId: milo.id });
+    const refusalsAfterGrant = afterGrant.filter((call) => call.taskId.startsWith("refusal:"));
+    expect(refusalsAfterGrant).toHaveLength(2); // unchanged: nothing new was reached for
+    expect(refusalsAfterGrant.filter((call) => call.toolName === "say_in")).toHaveLength(1);
+    expect(spokenBy(milo.id)).toContain("legitimate");
   });
 
   it("takes the capability away the moment the policy drops it, mid-conversation", async () => {
