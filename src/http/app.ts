@@ -321,6 +321,10 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post("/rooms/:id/join", (c) => {
     const who = principal(c);
+    // An agent's reach is an operator decision. Reading is membership-gated, so a credential that could join
+    // any room was a credential that could read any room — including ones nobody introduced it to, which is
+    // the boundary /dms already holds against cold-messageing guests. People join freely; agents are placed.
+    if (who.isAgent) throw new HttpError(403, "agents do not choose their own rooms; an admin adds or removes them");
     const roomId = c.req.param("id");
     if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
     store.join(who.participantId, roomId);
@@ -365,6 +369,9 @@ export function createApp(deps: AppDeps): Hono {
 
   app.post("/rooms/:id/leave", (c) => {
     const who = principal(c);
+    // Refused on both directions for the same reason: an agent that can walk out of a room can also be
+    // maneuvered out of one by whoever is talking to it, and then nobody sees its replies.
+    if (who.isAgent) throw new HttpError(403, "agents do not choose their own rooms; an admin adds or removes them");
     const roomId = c.req.param("id");
     if (!store.getConversation(roomId)) throw new HttpError(404, "no such room");
     store.leave(who.participantId, roomId);

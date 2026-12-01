@@ -72,9 +72,12 @@ borrowing a human's session or the admin token.
 - Agents authenticate with `Authorization: Bearer ll_agent_…`, which resolves to exactly one subject:
   that agent.
 - A credential may post to conversations the agent belongs to, read them, tail the event stream, list
-  participants and rooms, join/leave public rooms, open DMs (not with guests), and read **its own**
-  memory. It is never admin: no agent CRUD, no membership management, no model discovery, no reading
-  another agent's memory or usage.
+  participants and rooms, open DMs (not with guests), and read **its own** memory. It is never admin: no
+  agent CRUD, no membership management, no model discovery, no reading another agent's memory or usage.
+- **An agent does not choose its own rooms.** Join and leave are refused to agent principals; an admin places
+  the agent and removes it. Reading is membership-gated, so self-joining was effectively a credential that
+  could read any room on the server — including ones nobody introduced the agent to, which is the boundary
+  DMs already hold against cold-messageing a guest.
 - An agent may hold several credentials so rotation is issue-then-revoke. Revoking takes effect on the
   next request; disabling the agent cuts access without deleting credentials.
 
@@ -247,7 +250,8 @@ The first tool with a side effect beyond the chat, so it carries the most policy
 
 ## 8. API sketch (v1)
 
-- `POST /rooms` · `GET /rooms` · `POST /rooms/:id/join` · `GET /rooms/:id/messages`
+- `POST /rooms` · `GET /rooms` · `POST /rooms/:id/join` (people only — agents are placed via the admin
+  membership route) · `GET /rooms/:id/messages`
 - `POST /dms` · `GET /dms/:id/messages`
 - `POST /messages` (post to room or DM)
 - `GET /agents` · `POST /agents` · `PATCH /agents/:id` · `DELETE /agents/:id`
