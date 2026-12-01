@@ -57,6 +57,18 @@ export function Sidebar({
   const roomChats = conversations.filter((conversation) => conversation.kind === "room");
   const directMessages = conversations.filter((conversation) => conversation.kind === "dm");
 
+  /**
+   * People you could open a DM with right now, offered here rather than only inside the collapsed room
+   * browser several scrolls down. An empty Direct messages section otherwise reads as "there is nobody to
+   * talk to", when in fact there are agents sitting in the next room.
+   */
+  const existingPeers = new Set(directMessages.map((conversation) => conversation.peer?.id));
+  const dmCandidates = people.filter((person) => {
+    if (existingPeers.has(person.id)) return false;
+    // The server refuses guest-to-guest DMs, so offering that row would only produce a failure.
+    return !(me.kind === "guest" && person.kind === "guest");
+  });
+
   const createRoom = async (): Promise<void> => {
     const name = newRoomName.trim();
     if (name === "") return;
@@ -108,12 +120,23 @@ export function Sidebar({
           ))}
 
           <SectionLabel>Direct messages</SectionLabel>
-          {directMessages.length === 0 ? <Empty>None yet — pick someone below</Empty> : null}
+          {directMessages.length === 0 ? <Empty>No threads yet — start one below.</Empty> : null}
           {directMessages.map((conversation) => (
             <Item key={conversation.id} active={conversation.id === selectedId} unread={unread.has(conversation.id)} onClick={() => onSelect(conversation.id)}>
               <span className="truncate">{conversation.title}</span>
               {conversation.peer ? <AuthorBadge kind={conversation.peer.kind} /> : null}
             </Item>
+          ))}
+          {dmCandidates.map((person) => (
+            <button
+              key={person.id}
+              onClick={() => void openDm(person.id)}
+              title={`Open a direct message with ${person.displayName}`}
+              className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-1 text-left text-xs text-muted hover:bg-surface-raised hover:text-ink"
+            >
+              <span className="truncate">message {person.displayName}</span>
+              <AuthorBadge kind={person.kind} />
+            </button>
           ))}
 
           <SectionLabel>New room</SectionLabel>
