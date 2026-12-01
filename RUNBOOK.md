@@ -451,6 +451,13 @@ sqlite3 -header -column data/chat.sqlite \
 An agent can only use this while it already has a turn — there is no heartbeat that wakes it on a timer. Initiative
 without a trigger still means something said something.
 
+If an agent says it has no such tool, do not believe it. Agents answer "what tools do you see?" from what they
+believe they are, not from the request's tool schema, and they under-report: an agent holding two tools has described
+its inventory as one. Check the grant (`select tool_policy from agents where participant_id = '…'`), then settle it
+behaviorally with a directive that names the tool — *"use your say_in tool right now to send X the word PING"* — and
+look for the row in `tool_calls`. A named instruction is also what an agent needs the first time: the capability sits
+in the schema, and a direct order is what makes it get used.
+
 **Read a conversation you are not in.** The admin panel has an Inspect tab (list of every room and DM with
 counts, transcript on the right, no composer). Same thing from the CLI:
 
