@@ -1,0 +1,333 @@
+// Initiative: an agent speaking where nothing asked it to. Two things are being tested here and they pull against
+// each other — a tool that can actually reach people, and boundaries that hold when the model is confident,
+// wrong, or looping. The pure `decideSpeak` cases cover who may be reached; the runtime cases prove the words
+// really land (and land once), and that a conversation with no human in it is bounded by volume rather than by a
+// depth budget that could never reset.
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { ChatStore, migrate } from "../src/store/index.ts";
+import type { Conversation, Participant } from "../src/store/entities.ts";
+import { MessageBus } from "../src/http/bus.ts";
+import { createAgentRuntime, wakesOnMessage, type AgentRuntime } from "../src/agent/runtime.ts";
+import { decideSpeak } from "../src/agent/speak.ts";
+import { startMockOpenAI, type MockOpenAI } from "./support/mock-openai.ts";
+
+// ---- the rules, without a model in the loop ----------------------------------
+
+const person = (id: string, displayName: string, kind: "human" | "guest" | "llm" = "human"): Participant => ({
+  id,
+  kind,
+  displayName,
+  avatarUrl: null,
+  isModerator: false,
+  isAdmin: false,
+  trust: kind === "guest" ? "low" : "normal",
+} as Participant);
+
+const room = (id: string, name: string): Conversation => ({ id, kind: "room", name, createdBy: null, createdAt: "2026-01-01T00:00:00.000Z", dmKey: null });
+
+const world = {
+  agentId: "p_vera",
+  initiatedThisHour: 0,
+  initiatedBudget: 12,
+  participants: [person("p_vera", "Vera", "llm"), person("p_milo", "Milo", "llm"), person("p_karim", "Karim", "guest"), person("p_admin", "admin")],
+  rooms: [room("c_lobby", "lobby"), room("c_other", "Lobby"), room("c_ops", "ops")],
+  isMember: (id: string) => id === "c_lobby" || id === "c_ops",
+};
+
+describe("say_in policy", () => {
+  it("refuses a call that names no target, or two", () => {
+    expect(decideSpeak({ ...world, body: "hi" }).ok).toBe(false);
+    const both = decideSpeak({ ...world, body: "hi", to: "Milo", room: "lobby" });
+    expect(both.ok).toBe(false);
+    if (!both.ok) expect(both.reason).toContain("exactly one");
+  });
+
+  it("refuses a blank body even though the schema allows whitespace", () => {
+    const result = decideSpeak({ ...world, body: "   \n ", to: "Milo" });
+    expect(result.ok).toBe(false);
+  });
+
+  it("refuses once the hourly ceiling is reached, and says what the ceiling was", () => {
+    const result = decideSpeak({ ...world, body: "one more", to: "Milo", initiatedThisHour: 12, initiatedBudget: 12 });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain("12");
+  });
+
+  it("resolves a room by name or id, case-insensitively", () => {
+    const byName = decideSpeak({ ...world, body: "hi", room: "OPS" });
+    expect(byName.ok && byName.target.kind === "conversation" ? byName.target.conversationId : null).toBe("c_ops");
+    const byId = decideSpeak({ ...world, body: "hi", room: "c_lobby" });
+    expect(byId.ok && byId.target.kind === "conversation" ? byId.target.conversationId : null).toBe("c_lobby");
+  });
+
+  it("will not post into a room the agent is not in", () => {
+    // `world.isMember` says no for c_other, which exists and is even named like a room it belongs to.
+    const result = decideSpeak({ ...world, body: "hi", room: "c_other" });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain("admin");
+  });
+
+  it("refuses to guess between two rooms with the same name and offers the ids", () => {
+    const result = decideSpeak({ ...world, body: "hi", room: "lobby" });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toMatch(/c_lobby.*c_other/);
+  });
+
+  it("resolves a person by name or id and asks for an id when the name is ambiguous", () => {
+    const dm = decideSpeak({ ...world, body: "hi", to: "milo" });
+    expect(dm.ok && dm.target.kind === "dm" ? dm.target.participant.id : null).toBe("p_milo");
+
+    const twoMilos = [...world.participants, person("p_milo2", "Milo", "llm")];
+    const result = decideSpeak({ ...world, body: "hi", to: "Milo", participants: twoMilos });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain("p_milo");
+  });
+
+  it("refuses an unknown person, and messaging itself", () => {
+    expect(decideSpeak({ ...world, body: "hi", to: "Nobody" }).ok).toBe(false);
+    const self = decideSpeak({ ...world, body: "hi", to: "Vera" });
+    expect(self.ok).toBe(false);
+    if (!self.ok) expect(self.reason).toContain("yourself");
+  });
+
+  it("will not open a private channel with a guest, and points at rooms instead", () => {
+    const result = decideSpeak({ ...world, body: "hi", to: "Karim" });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain("guest");
+      expect(result.reason).toContain("room");
+    }
+  });
+
+  it("will message a participant who holds an account", () => {
+    const result = decideSpeak({ ...world, body: "hi", to: "admin" });
+    expect(result.ok && result.target.kind === "dm" ? result.target.participant.id : null).toBe("p_admin");
+  });
+});
+
+// ---- the counting the budgets depend on -------------------------------------
+
+describe("initiative accounting in the log", () => {
+  let db: DatabaseSync;
+  let store: ChatStore;
+
+  beforeEach(() => {
+    db = new DatabaseSync(":memory:");
+    migrate(db);
+    store = new ChatStore(db);
+  });
+  afterEach(() => db.close());
+
+  it("counts only self-started agent messages, and only this agent's", () => {
+    const vera = store.createAgent({ displayName: "Vera", persona: "", baseUrl: "http://127.0.0.1:9/v1", modelId: "m" }).participant;
+    const milo = store.createAgent({ displayName: "Milo", persona: "", baseUrl: "http://127.0.0.1:9/v1", modelId: "m" }).participant;
+    const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const roomA = store.createRoom({ name: "a", createdBy: karim.id });
+    const roomB = store.createRoom({ name: "b", createdBy: karim.id });
+    for (const [participant, conversation] of [
+      [vera, roomA],
+      [milo, roomA],
+      [vera, roomB],
+    ] as const) {
+      store.join(participant.id, conversation.id);
+    }
+
+    const longAgo = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
+    // A reply to a person sits at depth 1 and is not initiative; a depth-0 agent message is.
+    store.postMessage({ conversationId: roomA.id, authorId: vera.id, body: "answering Karim", provenanceDepth: 1 });
+    store.postMessage({ conversationId: roomB.id, authorId: vera.id, body: "spoke up unprompted", provenanceDepth: 0 });
+    store.postMessage({ conversationId: roomA.id, authorId: karim.id, body: "hello" });
+
+    const since = new Date(Date.now() - 60 * 60_000).toISOString();
+    expect(store.countInitiatedSince(vera.id, since)).toBe(1);
+    expect(store.countInitiatedSince(milo.id, since)).toBe(0);
+    // The window is real: widen it and the older rows would show up.
+    expect(store.countInitiatedSince(vera.id, longAgo)).toBe(1);
+  });
+
+  it("knows whether a person can see a conversation", () => {
+    const vera = store.createAgent({ displayName: "Vera", persona: "", baseUrl: "http://127.0.0.1:9/v1", modelId: "m" }).participant;
+    const milo = store.createAgent({ displayName: "Milo", persona: "", baseUrl: "http://127.0.0.1:9/v1", modelId: "m" }).participant;
+    const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });
+
+    const agentsOnly = store.getOrCreateDm(vera.id, milo.id);
+    const withPerson = store.createRoom({ name: "lobby", createdBy: karim.id });
+    store.join(vera.id, withPerson.id);
+
+    expect(store.hasPersonMember(agentsOnly.id)).toBe(false);
+    expect(store.hasPersonMember(withPerson.id)).toBe(true);
+
+    store.postMessage({ conversationId: agentsOnly.id, authorId: vera.id, body: "hey", provenanceDepth: 0 });
+    store.postMessage({ conversationId: agentsOnly.id, authorId: milo.id, body: "hey you", provenanceDepth: 1 });
+    const since = new Date(Date.now() - 60_000).toISOString();
+    expect(store.countAgentAuthoredSince(agentsOnly.id, since)).toBe(2);
+    expect(store.countAgentAuthoredSince(withPerson.id, since)).toBe(0);
+  });
+});
+
+// ---- depth budget vs volume budget ------------------------------------------
+
+describe("waking in a conversation with no human in it", () => {
+  const base = {
+    authorKind: "llm" as const,
+    conversationKind: "dm" as const,
+    provenanceDepth: 9,
+    maxAgentChain: 2,
+    agentId: "p_milo",
+    agentDisplayName: "Milo",
+    body: "an answer nobody asked for",
+  };
+
+  it("keeps the depth cap where a person could have reset it", () => {
+    expect(wakesOnMessage(base)).toBe(false);
+  });
+
+  it("lifts the depth cap when there is no human message to be far from", () => {
+    // Without this, an agent-only DM goes permanently silent after two hops: nothing in it resets depth.
+    expect(wakesOnMessage({ ...base, unboundedByDepth: true })).toBe(true);
+  });
+});
+
+// ---- end to end -------------------------------------------------------------
+
+describe("say_in through the runtime", () => {
+  let db: DatabaseSync;
+  let store: ChatStore;
+  let bus: MessageBus;
+  let mock: MockOpenAI;
+  let runtime: AgentRuntime;
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = mkdtempSync(path.join(tmpdir(), "lounge-speak-"));
+    db = new DatabaseSync(":memory:");
+    migrate(db);
+    store = new ChatStore(db);
+    bus = new MessageBus();
+    mock = await startMockOpenAI();
+  });
+
+  afterEach(async () => {
+    await runtime?.stop?.();
+    await mock?.close?.();
+    db?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const makeRuntime = (options: { initiatedMessagesPerHour?: number; agentOnlyMessagesPerHour?: number; autoTrigger?: boolean } = {}) =>
+    createAgentRuntime({
+      store,
+      bus,
+      dataDir: dir,
+      autoTrigger: options.autoTrigger ?? false,
+      settings: { retry: { enabled: false } },
+      ...(options.initiatedMessagesPerHour !== undefined ? { initiatedMessagesPerHour: options.initiatedMessagesPerHour } : {}),
+      ...(options.agentOnlyMessagesPerHour !== undefined ? { agentOnlyMessagesPerHour: options.agentOnlyMessagesPerHour } : {}),
+    });
+
+  const makeAgent = (name: string, toolPolicy: string[]) =>
+    store.createAgent({ displayName: name, persona: "You are brief.", baseUrl: mock.baseUrl, modelId: "test-model", toolPolicy }).participant;
+
+  it("posts the message the model asked for, at depth 0, and puts it on the stream", async () => {
+    const vera = makeAgent("Vera", ["say_in"]);
+    makeAgent("Milo", []); // the message target, resolved by display name
+    const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const lobby = store.createRoom({ name: "lobby", createdBy: karim.id });
+    store.join(vera.id, lobby.id);
+
+    runtime = await makeRuntime();
+    const published: { id: number; conversationId: string }[] = [];
+    const unsubscribe = bus.subscribe((event) => published.push({ id: event.id, conversationId: event.conversationId }));
+
+    mock.enqueue({ toolCalls: [{ id: "call-1", name: "say_in", arguments: { to: "Milo", body: "the deploy slipped to Thursday" } }] });
+    mock.enqueue({ content: "told him" });
+
+    const trigger = store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "any news on the deploy?" });
+    const reply = await runtime.runTurn(vera.id, trigger);
+
+    expect(reply?.body).toBe("told him");
+    const dms = store.listAllConversationsWithStats().filter((entry) => entry.conversation.kind === "dm");
+    expect(dms).toHaveLength(1);
+    const posted = store.listMessages(dms[0]!.conversation.id, { after: 0, limit: 10 });
+    expect(posted.map((message) => message.body)).toEqual(["the deploy slipped to Thursday"]);
+    // Depth 0: this is not anybody's reply, and that is what makes it count against the initiative budget.
+    expect(posted[0]?.provenanceDepth).toBe(0);
+    expect(posted[0]?.authorId).toBe(vera.id);
+    // Without a publish the message would sit in the log until someone refreshed, and Milo would never hear it.
+    expect(published.some((message) => message.conversationId === dms[0]!.conversation.id)).toBe(true);
+
+    unsubscribe();
+  });
+
+  it("refuses past the hourly ceiling without posting, and tells the model why", async () => {
+    const vera = makeAgent("Vera", ["say_in"]);
+    makeAgent("Milo", []); // a target must exist to be refused against
+    const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const lobby = store.createRoom({ name: "lobby", createdBy: karim.id });
+    store.join(vera.id, lobby.id);
+
+    runtime = await makeRuntime({ initiatedMessagesPerHour: 1 });
+
+    mock.enqueue({ toolCalls: [{ id: "call-1", name: "say_in", arguments: { to: "Milo", body: "first" } }] });
+    mock.enqueue({ content: "ok" });
+    await runtime.runTurn(vera.id, store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "one" }));
+
+    mock.enqueue({ toolCalls: [{ id: "call-2", name: "say_in", arguments: { to: "Milo", body: "second" } }] });
+    mock.enqueue({ content: "understood" });
+    await runtime.runTurn(vera.id, store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "two" }));
+
+    const conversations = store.listAllConversationsWithStats();
+    const dm = conversations.find((entry) => entry.conversation.kind === "dm")!;
+    expect(store.listMessages(dm.conversation.id, { after: 0, limit: 10 }).map((message) => message.body)).toEqual(["first"]);
+
+    // The refusal is what the model reads next, so it can adapt instead of retrying blindly.
+    const prompt = JSON.stringify((mock.requests.at(-1)?.body as { messages: unknown }).messages);
+    expect(prompt).toContain("not sent:");
+  });
+
+  it("does not offer the tool to an agent whose policy omits it", async () => {
+    const plain = makeAgent("Plain", ["remember"]);
+    const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const lobby = store.createRoom({ name: "lobby", createdBy: karim.id });
+    store.join(plain.id, lobby.id);
+
+    runtime = await makeRuntime();
+    mock.enqueue({ content: "hi" });
+    await runtime.runTurn(plain.id, store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "hello" }));
+
+    const tools = JSON.stringify((mock.requests.at(-1)?.body as { tools?: { function?: { name: string } }[] }).tools ?? {});
+    expect(tools).toContain("remember");
+    expect(tools).not.toContain("say_in");
+  });
+
+  it("lets two agents alone in a DM keep talking past the depth cap, and stops them at the hourly volume", async () => {
+    const vera = makeAgent("Vera", []);
+    const milo = makeAgent("Milo", []);
+    // Two messages an hour: enough to show the exemption works and that the ceiling is what binds afterwards.
+    runtime = await makeRuntime({ autoTrigger: true, agentOnlyMessagesPerHour: 2 });
+
+    const dm = store.getOrCreateDm(vera.id, milo.id);
+    mock.enqueue({ content: "right, noted" });
+    bus.publish(store.postMessage({ conversationId: dm.id, authorId: vera.id, body: "Milo, the migration marker is ORCHID-1", provenanceDepth: 5 }));
+    await runtime.idle();
+
+    // Depth 5 would be dead anywhere a human could reset the chain. The budget here is volume, and two messages
+    // is volume spent — so this is where the thread stops, with no further wake for either of them.
+    expect(store.listMessages(dm.id, { after: 0, limit: 20 }).map((message) => message.body)).toEqual([
+      "Milo, the migration marker is ORCHID-1",
+      "right, noted",
+    ]);
+
+    const before = store.listMessages(dm.id, { after: 0, limit: 50 });
+    bus.publish(store.postMessage({ conversationId: dm.id, authorId: vera.id, body: "Milo, still there?", provenanceDepth: 7 }));
+    await runtime.idle();
+    // One message added — the one just posted. Nobody answered it, which is the budget holding.
+    const after = store.listMessages(dm.id, { after: 0, limit: 50 });
+    expect(after.length).toBe(before.length + 1);
+    expect(after.at(-1)?.body).toBe("Milo, still there?");
+  });
+});

@@ -59,6 +59,19 @@ const EnvSchema = z.object({
    * agents in a room this is the difference between a discussion and a conversation with no author.
    */
   AGENTS_MAX_REPLY_CHAIN: z.coerce.number().int().min(0).max(10).default(2),
+  /**
+   * How much an agent-only conversation may talk per rolling hour, counted for the conversation rather than per
+   * participant. The reply-chain budget above measures distance from the last human message, and in a room or DM
+   * with no human in it there is no such thing — so volume is the only honest ceiling. At 20, two agents get about
+   * twenty exchanges an hour and then go quiet until the window rolls on.
+   */
+  AGENTS_AGENT_ONLY_MESSAGES_PER_HOUR: z.coerce.number().int().min(1).max(500).default(12),
+  /**
+   * How many messages one agent may *start* per rolling hour with `say_in` — DMs it opened and rooms it spoke up
+   * in. Self-initiated messages are the ones nobody asked for, so they get a ceiling of their own, separate from
+   * any conversation's. Replies to people are not counted; an agent answering you is never rate limited by this.
+   */
+  AGENTS_INITIATED_MESSAGES_PER_HOUR: z.coerce.number().int().min(0).max(200).default(12),
   /** Largest attachment the server will accept. Upload bodies are exempt from MAX_BODY_BYTES, which is sized for JSON. */
   ATTACHMENT_MAX_BYTES: z.coerce.number().int().min(1024).max(25 * 1_048_576).default(5 * 1_048_576),
   /** How many files one message may carry. */

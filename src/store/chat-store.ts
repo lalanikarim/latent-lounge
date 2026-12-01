@@ -320,6 +320,46 @@ export class ChatStore {
     }));
   }
 
+  /**
+   * Agent-authored messages in one conversation since `sinceIso`. A ceiling check, not a history walk: it is
+   * consulted for every incoming message, so it stays one indexed count.
+   */
+  countAgentAuthoredSince(conversationId: string, sinceIso: string): number {
+    const row = this.stmt(
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE conversation_id = ? AND author_kind = 'llm' AND created_at >= ?`,
+      )
+      .get(conversationId, sinceIso) as { n: number };
+    return row.n;
+  }
+
+  /**
+   * Whether a person (guest or account) can see this conversation. False means only agents are members, and the
+   * reply-chain budget stops meaning anything there — there is no last human word to be far from.
+   */
+  hasPersonMember(conversationId: string): boolean {
+    const row = this.stmt(
+        `SELECT 1 AS hit FROM membership m JOIN participants p ON p.id = m.participant_id
+         WHERE m.conversation_id = ? AND p.kind <> 'llm' LIMIT 1`,
+      )
+      .get(conversationId);
+    return row !== undefined;
+  }
+
+  /**
+   * Messages this agent started since `sinceIso`, across every conversation. A self-started message is exactly an
+   * agent-authored message at provenance depth 0 — answering a person lands at depth 1 and above — so the budget
+   * needs no new column and no state that could drift from the log.
+   */
+  countInitiatedSince(agentId: string, sinceIso: string): number {
+    const row = this.stmt(
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE author_id = ? AND author_kind = 'llm' AND provenance_depth = 0 AND created_at >= ?`,
+      )
+      .get(agentId, sinceIso) as { n: number };
+    return row.n;
+  }
+
   join(participantId: string, conversationId: string): void {
     this.stmt("INSERT OR IGNORE INTO membership (conversation_id, participant_id, joined_at) VALUES (?, ?, ?)")
       .run(conversationId, participantId, nowIso());
