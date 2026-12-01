@@ -49,12 +49,22 @@ $DATA_DIR/blobs/               # uploaded attachments, by content hash (only if 
 Both run in WAL mode with foreign keys on. The message log is append-only (enforced by triggers);
 nothing in it is ever compacted — agent context compaction happens separately from it.
 
-You will see the project's original name inside `agents.sqlite`: the transcript entry type
-`modelchat.chat_turn`, the extension names `modelchat-memory` and `modelchat-fetch`, the approval signal
-`modelchat.approval`, and the placeholder key `modelchat-local`. Those strings are stored data, so they kept
-their spelling when the product was renamed. Inspecting or grepping a database for `modelchat` is expected;
-renaming them in code without rewriting those rows is not — it separates transcripts from their own entry
-types.
+You will find the project's original name inside `agents.sqlite`, and nowhere else — `chat.sqlite` has no
+legacy strings at all. Three families, all written by our own code:
+
+| String | Where it lands | Volume |
+| --- | --- | --- |
+| `modelchat.chat_turn` | `entries.record`, the `kind` of each injected chat turn (provenance lives in its `data`) | one row per handled turn, forever |
+| `modelchat-memory`, `modelchat-fetch`, `modelchat-approvals` | `document_revisions.content`, inside each agent's `pi.agent` snapshot: `"extensions":{"add":[…],"remove":[…]}` | one base revision per agent |
+| `mc_<hash>` provider ids | `pi.provider` documents, and referenced by the model block of `pi.agent`. Derived from `baseUrl\|apiKeyRef`, prefix in `src/agent/models.ts` | one per distinct endpoint+credential pair |
+
+Not present in this deployment, though the names are in the code: the approval signal `modelchat.approval`
+and its deadline memos (nothing has been parked since the reset), and `modelchat-local` plus the
+`source: "modelchat"` label (they only apply to keyless endpoints; every current agent has a real key).
+
+These strings are stored data, not branding, so they kept their spelling through the rename. Grepping a
+database for `modelchat` is expected; renaming one in code without rewriting those rows is not — it separates
+transcripts from their own entry types and agent snapshots from the extensions they selected.
 
 To back up consistently, take both files together while writers are quiet:
 

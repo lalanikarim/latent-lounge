@@ -11,8 +11,11 @@ export const PROVIDER_PREFIX = "mc";
 /**
  * pi-ai requires a non-empty key; keyless local servers accept any placeholder.
  *
- * Placeholder and auth-source strings below are reported back through pi-ai and may be recorded with a run,
- * so they kept their original spelling through the rename rather than being rewritten in place.
+ * `PROVIDER_PREFIX` below is storage: provider ids are `<prefix>_<hash of baseUrl|apiKeyRef>` and land in the
+ * durable `pi.provider` documents, so renaming it re-keys identities that existing agent snapshots reference.
+ * The placeholder and auth-source strings are not stored by this deployment (they only apply to keyless
+ * endpoints, and all current agents have real keys), but they name the same thing pi-ai reports back, so they
+ * were left consistent with the prefix rather than half-renamed.
  */
 export const LOCAL_PLACEHOLDER_KEY = "modelchat-local";
 
