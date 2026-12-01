@@ -88,6 +88,9 @@ function plainTitle(title: string): string {
 function renderMessage(message: Message): string {
   const header = `## ${message.authorName} · ${message.authorKind} — ${stamp(message.createdAt)} · #${message.id}`;
   const notes: string[] = [];
+  // Marked in the transcript because an export is how someone later reconstructs why an agent did
+  // something, and "who was entitled to tell it that" is part of that answer.
+  if (message.authority === "operator") notes.push("**operator directive** — signed with the admin credential");
   if (message.replyTo !== null && message.replyTo !== undefined) notes.push(`↳ in reply to #${message.replyTo}`);
 
   let body: string;

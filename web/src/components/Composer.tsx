@@ -10,13 +10,16 @@ export function Composer({
   placeholder,
   muted = false,
   canAttach = true,
+  canDirect = false,
   onUpload,
 }: {
-  onSend: (body: string, attachments: string[]) => Promise<void>;
+  onSend: (body: string, attachments: string[], asOperator?: boolean) => Promise<void>;
   placeholder: string;
   /** A moderator muted the sender here. The explanation replaces the input rather than disabling it silently. */
   muted?: boolean;
   canAttach?: boolean;
+  /** Holds admin credentials, so may send operator directives. Off unless the caller says otherwise. */
+  canDirect?: boolean;
   onUpload?: ((file: File) => Promise<Attachment>) | undefined;
 }): JSX.Element {
   const [value, setValue] = useState("");
@@ -24,6 +27,9 @@ export function Composer({
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Privilege is never sticky. A directive instructs agents to act, so each one has to be a decision someone
+  // made; leaving the mode latched would let the next ordinary reply inherit it by habit.
+  const [operatorMode, setOperatorMode] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -33,9 +39,10 @@ export function Composer({
     setBusy(true);
     setError(null);
     try {
-      await onSend(body, attachments.map((item) => item.id));
+      await onSend(body, attachments.map((item) => item.id), operatorMode);
       setValue("");
       setAttachments([]);
+      setOperatorMode(false);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -110,6 +117,23 @@ export function Composer({
 
       {error !== null ? <p className="mb-2 text-[11px] text-danger">{error}</p> : null}
 
+      {canDirect ? (
+        <label className="mb-2 flex cursor-pointer items-center gap-2 text-[11px]">
+          <input
+            type="checkbox"
+            checked={operatorMode}
+            onChange={(event) => setOperatorMode(event.target.checked)}
+            className="accent-warning"
+            aria-label="send as operator directive"
+          />
+          <span className={operatorMode ? "font-semibold text-warning" : "text-muted"}>
+            {operatorMode
+              ? "operator directive — posts as the admin participant; agents follow it rather than argue"
+              : "send as operator directive (posts as the admin participant, signed with admin credentials)"}
+          </span>
+        </label>
+      ) : null}
+
       <div className="flex items-end gap-2">
         {canAttach && onUpload !== undefined ? (
           <>
@@ -137,9 +161,9 @@ export function Composer({
         <button
           type="submit"
           disabled={busy || uploading || (value.trim() === "" && attachments.length === 0)}
-          className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-black transition disabled:opacity-40"
+          className={`rounded-lg px-4 py-2 text-sm font-medium text-black transition disabled:opacity-40 ${operatorMode ? "bg-warning" : "bg-accent"}`}
         >
-          Send
+          {operatorMode ? "Direct" : "Send"}
         </button>
       </div>
       <p className="mt-1 text-[11px] text-muted">Enter to send · Shift+Enter for a new line · markdown supported</p>

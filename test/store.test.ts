@@ -64,6 +64,9 @@ describe("migrations", () => {
       DROP TABLE agent_turns;
       ALTER TABLE agent_turns_old RENAME TO agent_turns;
       ALTER TABLE agents DROP COLUMN paused_at;
+      -- Undo every migration at or after 10, not just the one under test: migrate() replays them all,
+      -- and a column still standing from a rewound migration fails as "duplicate column name".
+      ALTER TABLE messages DROP COLUMN authority;
       DELETE FROM schema_migrations WHERE version >= 10;
     `);
 

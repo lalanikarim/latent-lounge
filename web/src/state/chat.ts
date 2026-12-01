@@ -9,6 +9,8 @@ export type PendingMessage = {
   authorId: string;
   authorName: string;
   body: string;
+  /** Mirrors Message.authority so an operator directive is labelled while it is still in flight. */
+  authority?: "participant" | "operator";
   createdAt: string;
   failed?: string | undefined;
 };

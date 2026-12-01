@@ -111,7 +111,7 @@ export function App(): JSX.Element {
   }, []);
 
   const send = useCallback(
-    async (body: string, attachments: string[] = []): Promise<void> => {
+    async (body: string, attachments: string[] = [], asOperator = false): Promise<void> => {
       if (me === null || selectedId === null) return;
       const pending: PendingMessage = {
         tempId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -119,11 +119,21 @@ export function App(): JSX.Element {
         authorId: me.id,
         authorName: me.displayName,
         body,
+        // Marked locally so the operator chip appears immediately rather than after the round trip. The
+        // author shown while sending is still this session's; the server answers with the admin participant,
+        // who is the real author of a directive, and that replaces it.
+        ...(asOperator ? { authority: "operator" as const } : {}),
         createdAt: new Date().toISOString(),
       };
       dispatch({ type: "pending added", pending });
       try {
-        const { message } = await api.send(selectedId, body, undefined, attachments.length > 0 ? attachments : undefined);
+        const { message } = await api.send(
+          selectedId,
+          body,
+          undefined,
+          attachments.length > 0 ? attachments : undefined,
+          asOperator,
+        );
         dispatch({ type: "message received", message });
         dispatch({ type: "pending settled", tempId: pending.tempId });
       } catch (cause) {
@@ -243,6 +253,7 @@ export function App(): JSX.Element {
           onSend={send}
           canModerate={canModerate}
           canManageAgents={adminEnabled || me.isAdmin === true}
+          canDirect={adminEnabled}
           onRemoveMessage={(message) => void removeMessage(message)}
           onRestoreMessage={(message) => void restoreMessage(message)}
           onRename={(name) => void renameRoom(name)}

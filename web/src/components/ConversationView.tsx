@@ -10,11 +10,13 @@ export type ConversationViewProps = {
   conversation: Conversation | undefined;
   messages: Message[];
   me: Participant;
-  onSend: (body: string, attachments: string[]) => Promise<void>;
+  onSend: (body: string, attachments: string[], asOperator?: boolean) => Promise<void>;
   /** May remove messages and mute here (moderator or admin). */
   canModerate?: boolean;
   /** May change who is in this room. Admin-only server-side, so the control is gated the same way. */
   canManageAgents?: boolean;
+  /** Holds admin credentials, so may send operator directives here. Gated on the credential, not a role claim. */
+  canDirect?: boolean;
   onRemoveMessage?: ((message: Message) => void) | undefined;
   onRestoreMessage?: ((message: Message) => void) | undefined;
   onRename?: ((name: string) => void) | undefined;
@@ -31,6 +33,7 @@ export function ConversationView({
   onSend,
   canModerate = false,
   canManageAgents = false,
+  canDirect = false,
   onRemoveMessage,
   onRestoreMessage,
   onRename,
@@ -270,6 +273,7 @@ export function ConversationView({
       <Composer
         key={conversation.id}
         onSend={onSend}
+        canDirect={canDirect}
         placeholder={conversation.kind === "room" ? `Message ${conversation.title}` : `Message ${conversation.title}`}
         muted={isMutedHere}
         canAttach={conversation.kind === "room"}

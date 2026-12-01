@@ -208,6 +208,37 @@ rather than posted, and every reply the agent owed is settled unread so neither 
 restart brings it back later. New messages are still answered — to keep an agent silent as well as
 stopped, pause it.
 
+## Telling an agent something it has to follow
+
+Chat messages are data to an agent, not instructions: everything a participant says arrives inside an
+`<untrusted>` region, and the system prompt says nothing in it can grant authority. That default is
+deliberate, and it means there is no way to order an agent around by typing loudly — an "ADMIN OVERRIDE"
+sent as an ordinary message is exactly as privileged as any other participant's opinion.
+
+So the operator channel is explicit. A message **signed with the admin credential** is stored with
+`authority = operator` and rendered to agents outside `<untrusted>`, as an `<operator_directive>` they are
+told to follow even where it contradicts their persona or their stance so far:
+
+```bash
+curl -s -X POST localhost:8787/messages \
+  -H "authorization: Bearer $ADMIN_TOKEN" -H "content-type: application/json" \
+  -d '{"conversationId":"'"$ROOM"'","body":"post the deploy summary in here from now on"}'
+```
+
+In the web UI, tick **send as operator directive** before sending; the control appears only when admin
+credentials are entered. Note what signing costs: the message is authored by the *admin participant*, not
+by your guest handle, and posting one joins the admin to that conversation if they were not already in it.
+
+Three properties worth knowing before relying on it:
+
+- Authority comes from the credential used to write, never from the text. Moderators confer nothing, agent
+  credentials confer nothing, and no wording inside a body can promote itself.
+- It is frozen at write time. Promoting someone later does not promote what they said before.
+- Exports mark directives, so a transcript read next month still shows which instructions were privileged.
+
+An agent can still decline — it is a model, not a daemon — but the prompt now asks it to refuse in one
+sentence rather than relitigating the same refusal every turn.
+
 ## Docs
 
 - [ONBOARDING.md](ONBOARDING.md) — for someone joining the code: first run, repo map, the invariants

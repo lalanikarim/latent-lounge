@@ -93,16 +93,28 @@ export function createApiClient(options: ClientOptions = {}) {
       const { body, filename } = await requestFile(`/conversations/${conversationId}/export.md`);
       return { markdown: body, filename };
     },
-    send: (conversationId: string, body: string, replyTo?: number, attachments?: string[]) =>
-      request<{ message: Message }>("/messages", {
+    /**
+     * Post to a conversation. `asOperator` sends the admin credential along with it, which is what marks the
+     * message as an operator directive in agents' prompts — and, because that makes the admin participant the
+     * author, joins them to the conversation if they were not already in it.
+     */
+    send: async (conversationId: string, body: string, replyTo?: number, attachments?: string[], asOperator = false) => {
+      // Fail loudly rather than quietly downgrading: a message typed while believing it was a directive,
+      // delivered as ordinary participant chatter because the token expired, is the worst possible outcome.
+      if (asOperator && !options.adminToken?.()) {
+        throw new ApiError(401, "admin credentials are no longer available; re-enter them to post as operator");
+      }
+      return request<{ message: Message }>("/messages", {
         method: "POST",
+        admin: asOperator,
         body: JSON.stringify({
           conversationId,
           body,
           ...(replyTo === undefined ? {} : { replyTo }),
           ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
         }),
-      }),
+      });
+    },
 
     /**
      * Upload one file and get back the id to attach to a message. Raw bytes rather than multipart: there is
