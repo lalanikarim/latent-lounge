@@ -53,7 +53,14 @@ export type Conversation = {
   muted?: boolean;
 };
 
-export type AgentSummary = { participantId: string; displayName: string; enabled: boolean };
+export type AgentSummary = {
+  participantId: string;
+  displayName: string;
+  /** Configuration: an admin took the agent out of service. */
+  enabled: boolean;
+  /** Live state: held by an operator, expected to be released. */
+  paused: boolean;
+};
 
 export type AgentConfig = {
   participantId: string;

@@ -87,6 +87,12 @@ export async function startServer(overrides: Partial<Config> = {}): Promise<Runn
     approvals: {
       deliver: (taskId, allow, note) => runtime.deliverApproval({ taskId, allow, note }),
     },
+    // Same shape as approvals: the HTTP layer gets the three operations it needs, not the runtime.
+    agentControl: {
+      pause: (agentId) => runtime.pauseAgent(agentId),
+      resume: (agentId) => runtime.resumeAgent(agentId),
+      stop: (agentId) => runtime.stopAgent(agentId),
+    },
   });
 
   const server: ServerType = serve({ fetch: app.fetch, hostname: config.HOST, port: config.PORT });

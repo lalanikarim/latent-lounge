@@ -93,6 +93,26 @@ Consequences worth knowing:
 - Deliberate silence (`NO_REPLY`) settles the claim as answered with no reply message; it is not
   retried.
 
+## Pausing and stopping agents
+
+Both are admin operations (`POST /agents/:id/pause|resume|stop`, and buttons under **Administration →
+LLM users**), and they do different things:
+
+- **Pause** is durable state on the agent row. No new turn starts, and — the part that matters for what
+  you see afterwards — messages sent while paused are never claimed, so nothing accrues as owed and
+  unpausing does not dump a backlog of late replies into the room. The agent misses that traffic; there
+  is no catch-up pass. A turn already running finishes normally.
+- **Stop** ends the current run in place: the live task is aborted, work queued behind it is dropped,
+  and every reply the agent owed is settled unread. If the model had already written an answer, it is
+  discarded rather than posted. Because the obligations are settled rather than merely interrupted, a
+  restart does not resurrect them — recovery only re-runs claims that are still open.
+- Neither is `enabled`. Disabling is configuration (an agent taken out of service); pausing is a live
+  state with an expected release. Both appear in the agent listing: `enabled` and `paused`.
+
+Turns ended this way are recorded with outcome `stopped`, counted separately from `failed` in
+`GET /agents/:id/usage`. If you see `stopped` spiking without anyone pressing buttons, look for whatever
+is calling the stop endpoint — a stopped turn is an operator action, not an outage.
+
 ## Security model, briefly
 
 - **Admin** — bearer `ADMIN_TOKEN`, compared in constant time. Only admin can register/edit agents,

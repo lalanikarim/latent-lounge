@@ -15,7 +15,7 @@ import {
   type Submission,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { ChatStore, Message } from "../store/index.ts";
+import type { AgentTurn, ChatStore, Message } from "../store/index.ts";
 import type { MessageBus } from "../http/bus.ts";
 import { buildModelCatalog, providerIdFor } from "./models.ts";
 import { createMemoryManager, distillPrompt, type Distiller, type MemoryManager, type MemoryOptions } from "./memory.ts";
@@ -139,6 +139,18 @@ export type AgentRuntime = {
     allow: boolean;
     note?: string | undefined;
   }): Promise<"delivered" | "duplicate" | "invalid" | "closed" | "not_found">;
+  /**
+   * Hold an agent: no new turn starts for it, and nothing is owed for messages it skips while paused.
+   * Durable — a restart keeps the agent paused. An in-flight turn is left alone; use `stopAgent` for that.
+   */
+  pauseAgent(agentId: string): boolean;
+  /** Lift a pause and run whatever the agent accumulated while held. Returns how many turns were re-queued. */
+  resumeAgent(agentId: string): Promise<number>;
+  /**
+   * End an agent's current chain of thought in place: abort the running turn, drop work queued behind it,
+   * and settle every reply it owed so neither a queue drain nor a restart resurrects it.
+   */
+  stopAgent(agentId: string): Promise<{ settled: number; aborted: boolean }>;
   /** Wait until no turn is in flight (tests, shutdown). */
   idle(): Promise<void>;
   stop(): Promise<void>;
@@ -281,6 +293,12 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   // than inline: it is note taking after the reply, and awaiting a distiller model call here would
   // add latency to a message nobody is waiting on. Serialized per agent so notes still land in turn
   // order, and tracked as in-flight so idle() and stop() wait for it.
+  // Operator control state. `running` lets a stop reach the turn that is executing right now (turns are
+  // serialized per agent, so one handle per agent is enough); `stopped` marks that the interruption was
+  // requested rather than earned, so the turn records "stopped" instead of reporting an endpoint failure.
+  const running = new Map<string, Conversation>();
+  const stopped = new Set<string>();
+
   const memoryChains = new Map<string, Promise<void>>();
   const afterMemory = (agentId: string, work: () => Promise<void>): void => {
     const previous = memoryChains.get(agentId) ?? Promise.resolve();
@@ -363,16 +381,32 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     // Isolation by construction: an agent that is not a member of the conversation never gets a
     // turn, whatever path asked for one.
     if (!options.store.isMember(agentId, trigger.conversationId)) return settleWithoutReply();
-    if (!options.store.getAgent(agentId)) return settleWithoutReply();
+    const agentConfig = options.store.getAgent(agentId);
+    if (!agentConfig) return settleWithoutReply();
+
+    // Paused: hold the obligation rather than discharging it. The claim stays open so a resume still owes
+    // this message; only work that starts after the pause is held, which is what "pause" has to mean for a
+    // queue — dropping it would lose messages, running it would ignore the operator.
+    if (agentConfig.pausedAt !== null) return null;
 
     const claim = acquired ?? options.store.claimAgentReply(agentId, trigger.id);
     if (!claim) return null; // already answered, deliberately silent, or being handled elsewhere
+
+    // A stop may have settled this claim while the turn sat in the queue. Re-read the ledger before doing
+    // any work: it is the single answer to "is this still owed?", and that has to survive both a queued
+    // turn behind a stopped one and a process restart.
+    if (acquired) {
+      const open = options.store.openAgentReply(agentId, trigger.id);
+      if (open === null || open.requestId !== acquired.requestId) return null;
+    }
     const { requestId, attempt } = claim;
 
     // One accounting row per attempt, written whichever way the turn ends. `started` measures the
     // model call only, not the queue wait — operators read it as endpoint latency.
     const started = performance.now();
-    const record = (outcome: "replied" | "silent" | "failed", usage: TurnUsage = EMPTY_USAGE): void => {
+    // `stopped` is an operator ending the turn, not an endpoint failing — reading a spike of "failed" as
+    // model trouble is how an outage gets invented out of someone pressing a button.
+    const record = (outcome: AgentTurn["outcome"], usage: TurnUsage = EMPTY_USAGE): void => {
       try {
         options.store.recordAgentTurn({
           agentId,
@@ -417,6 +451,7 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       };
       activeTurns.set(durableId, turnContext);
 
+      running.set(agentId, conversation);
       let answer: TurnAnswer;
       try {
         const submission = await conversation.submit(
@@ -430,11 +465,17 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
         );
         answer = await answerText(conversation, submission);
       } finally {
+        running.delete(agentId);
         activeTurns.delete(durableId);
       }
 
       if (answer.text === null) {
-        // The turn settled without an answer (model error, abort): open the next attempt.
+        if (stopped.has(agentId)) {
+          // An abort is not an endpoint failure: record it as stopped and leave the settled claim alone.
+          record("stopped", answer.usage);
+          return null;
+        }
+        // The turn settled without an answer (model error): open the next attempt.
         record("failed", answer.usage);
         options.store.failAgentReply(agentId, trigger.id);
         return null;
@@ -444,6 +485,13 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
         record("silent", answer.usage);
         options.store.completeAgentReply(agentId, trigger.id, SETTLED_WITHOUT_REPLY); // deliberately silent
         if (memory) afterMemory(agentId, () => memory.record(agentId, trigger, null)); // silence still internalizes
+        return null;
+      }
+
+      // A stop that arrived while the model was answering wins: the reply is dropped rather than posted,
+      // because an operator who ended this chain of thought should not see its conclusion appear anyway.
+      if (stopped.has(agentId) || options.store.openAgentReply(agentId, trigger.id) === null) {
+        record("stopped", answer.usage);
         return null;
       }
 
@@ -457,7 +505,9 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
       if (memory) afterMemory(agentId, () => memory.record(agentId, trigger, posted.body));
       return posted;
     } catch (error) {
-      record("failed");
+      // An aborted run can surface as a thrown interruption; either way it was asked for, not suffered.
+      if (stopped.has(agentId)) record("stopped");
+      else record("failed");
       // Open the next attempt so a later trigger or recovery pass retries under a fresh request id.
       options.store.failAgentReply(agentId, trigger.id);
       throw error;
@@ -484,9 +534,14 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
   };
 
   // Synchronous by design: it only re-enqueues work, so `await` would be decoration.
-  const runRecovery = (): number => {
+  const runRecovery = (agentId?: string): number => {
     let requeued = 0;
     for (const pending of options.store.pendingAgentReplies()) {
+      // A paused agent keeps its obligations but does not act on them; `resumeAgent` drains them.
+      if (agentId !== undefined && pending.agentId !== agentId) continue;
+      // `?? false` keeps a deleted agent's claim recoverable, so runTurn settles it instead of leaving it
+      // owed forever.
+      if (options.store.getAgent(pending.agentId)?.pausedAt ?? false) continue;
       const trigger = options.store.getMessage(pending.triggerMessage);
       if (!trigger) continue;
       requeued += 1;
@@ -524,6 +579,36 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     recoverPending: () => Promise.resolve(runRecovery()),
     deliverApproval: ({ taskId, allow, note }) =>
       harness.signal(taskId as never, APPROVAL_SIGNAL, taskId, { allow, note: note ?? "" }, ctx),
+    pauseAgent: (agentId) => options.store.setAgentPaused(agentId, true) !== null,
+    // Returns a Promise because the control surface is async end to end; draining itself is synchronous
+    // today, and an agent's held turns are only ever the ones queued when the pause landed — messages
+    // that arrived while paused were never claimed, so this is not a replay of everything said in between.
+    resumeAgent: (agentId) =>
+      Promise.resolve(options.store.setAgentPaused(agentId, false) === null ? 0 : runRecovery(agentId)),
+    stopAgent: async (agentId) => {
+      // Settle first: every queued turn re-reads its claim before it starts, so this is what stops the
+      // backlog, and it is also what keeps a restart from running it.
+      const settled = options.store.settleOpenAgentReplies(agentId);
+      stopped.add(agentId);
+      const conversation = running.get(agentId);
+      let aborted = false;
+      try {
+        if (conversation) {
+          // Ends the run in place: queued inputs withdrawn, live tasks aborted, resolves once idle.
+          await conversation.abort(ctx);
+          aborted = true;
+        }
+        const tail = queues.get(agentId);
+        if (tail) await tail; // let the aborted turn unwind and record itself before we clear the mark
+      } catch (error) {
+        // The obligations are already settled, so a failed abort is reported rather than thrown: the
+        // operator's stop took effect either way, and `aborted: false` says the run itself may be live.
+        console.error(`[agent] abort failed for ${agentId}:`, error instanceof Error ? error.message : error);
+      } finally {
+        stopped.delete(agentId);
+      }
+      return { settled, aborted };
+    },
     idle: async () => {
       while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
     },

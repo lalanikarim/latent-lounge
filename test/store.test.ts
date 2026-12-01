@@ -21,6 +21,73 @@ describe("migrations", () => {
     expect(currentSchemaVersion(db)).toBe(version);
     db.close();
   });
+
+  it("widens the turn outcome on upgrade without losing recorded turns", () => {
+    // Simulate a database written before `stopped` existed: old table shape, old CHECK, real rows, and
+    // migrations rewound to just before the widening. Upgrading must keep every row and accept the new value.
+    const db = new DatabaseSync(":memory:");
+    migrate(db);
+    const store = new ChatStore(db);
+    const human = store.createParticipant({ kind: "human", displayName: "Karim" });
+    const room = store.createRoom({ name: "lobby", createdBy: human.id });
+    const { participant } = store.createAgent({ displayName: "Nova", persona: "", baseUrl: "http://127.0.0.1:1/v1", modelId: "m" });
+    const trigger = store.postMessage({ conversationId: room.id, authorId: human.id, body: "hi" });
+    store.recordAgentTurn({
+      agentId: participant.id,
+      conversationId: room.id,
+      triggerMessage: trigger.id,
+      attempt: 1,
+      modelId: "m",
+      outcome: "replied",
+      durationMs: 10,
+      inputTokens: 1,
+      outputTokens: 2,
+      totalTokens: 3,
+    });
+
+    db.exec(`
+      CREATE TABLE agent_turns_old (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id        TEXT NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL,
+        trigger_message INTEGER NOT NULL,
+        attempt         INTEGER NOT NULL,
+        model_id        TEXT NOT NULL DEFAULT '',
+        outcome         TEXT NOT NULL CHECK (outcome IN ('replied', 'silent', 'failed')),
+        duration_ms     INTEGER NOT NULL DEFAULT 0,
+        input_tokens    INTEGER NOT NULL DEFAULT 0,
+        output_tokens   INTEGER NOT NULL DEFAULT 0,
+        total_tokens    INTEGER NOT NULL DEFAULT 0,
+        created_at      TEXT NOT NULL
+      );
+      INSERT INTO agent_turns_old SELECT * FROM agent_turns;
+      DROP TABLE agent_turns;
+      ALTER TABLE agent_turns_old RENAME TO agent_turns;
+      ALTER TABLE agents DROP COLUMN paused_at;
+      DELETE FROM schema_migrations WHERE version >= 10;
+    `);
+
+    expect(migrate(db)).toBeGreaterThanOrEqual(2);
+
+    const rows = db.prepare("SELECT outcome FROM agent_turns").all() as { outcome: string }[];
+    expect(rows).toEqual([{ outcome: "replied" }]); // the history survived the rebuild
+    expect(() =>
+      store.recordAgentTurn({
+        agentId: participant.id,
+        conversationId: room.id,
+        triggerMessage: trigger.id,
+        attempt: 2,
+        modelId: "m",
+        outcome: "stopped",
+        durationMs: 1,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+      }),
+    ).not.toThrow();
+    expect(store.agentUsage(participant.id).stopped).toBe(1);
+    db.close();
+  });
 });
 
 describe("participants", () => {

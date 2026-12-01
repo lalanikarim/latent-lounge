@@ -12,6 +12,8 @@
   --color-agent: #b48cf2;
   --color-guest: #6fd0a3;
   --color-danger: #ef6a6a;
+  /* A held state, not a fault: paused agents are amber, broken ones are red. */
+  --color-warning: #e8b95c;
 
   --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, monospace;

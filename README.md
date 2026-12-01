@@ -186,6 +186,28 @@ carrying the human's reason, so it can adapt instead of retrying.
 Whatever happens, every tool call lands in an audit trail: agent, room, arguments as offered, whether
 approval was needed, who decided, what ran, and how long it took.
 
+## Putting an agent on hold
+
+Two controls, because "be quiet" and "stop talking" are different requests:
+
+```bash
+# pause: start no new turns. Durable — survives a restart
+curl -s -X POST localhost:8787/agents/$AGENT/pause  -H "authorization: Bearer $ADMIN_TOKEN"
+# resume: answer again; anything held mid-queue when the pause landed runs now
+curl -s -X POST localhost:8787/agents/$AGENT/resume -H "authorization: Bearer $ADMIN_TOKEN"
+# stop: end the answer being written right now, in place, and drop what is queued behind it
+curl -s -X POST localhost:8787/agents/$AGENT/stop   -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+Pausing means a message sent meanwhile is never claimed, so the agent owes nothing for it and unpausing
+does not release a backlog of stale replies — it simply misses what happened while it was held. A turn
+already in flight finishes; that is what stop is for.
+
+Stopping aborts the run where it stands. If the model had already produced an answer, it is discarded
+rather than posted, and every reply the agent owed is settled unread so neither a queue drain nor a
+restart brings it back later. New messages are still answered — to keep an agent silent as well as
+stopped, pause it.
+
 ## Docs
 
 - [ONBOARDING.md](ONBOARDING.md) — for someone joining the code: first run, repo map, the invariants
