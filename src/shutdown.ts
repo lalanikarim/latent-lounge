@@ -59,18 +59,18 @@ export function installShutdownHandlers(options: {
     process.on(signal, () => {
       // A second signal while wedged means the operator wants out now.
       if (closing) {
-        log(`[modelchat] ${signal} again during shutdown: forcing exit`);
+        log(`[latent-lounge] ${signal} again during shutdown: forcing exit`);
         exit(1);
         return;
       }
       closing = true;
-      log(`[modelchat] ${signal}: closing`);
+      log(`[latent-lounge] ${signal}: closing`);
       void closeWithin(close, timeoutMs).then((outcome) => {
         if (outcome === "closed") {
           exit(0);
           return;
         }
-        log(`[modelchat] ${signal}: still closing after ${timeoutMs}ms — forcing exit (unflushed work resumes on next boot)`);
+        log(`[latent-lounge] ${signal}: still closing after ${timeoutMs}ms — forcing exit (unflushed work resumes on next boot)`);
         exit(1);
       });
     });

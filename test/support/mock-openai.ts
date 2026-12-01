@@ -1,5 +1,5 @@
 // A scripted OpenAI-compatible chat-completions endpoint for tests. It speaks the SSE chunk
-// format so pi-ai exercises its real client stack against ModelChat's provider registration.
+// format so pi-ai exercises its real client stack against Latent Lounge's provider registration.
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 

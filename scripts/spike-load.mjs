@@ -1,4 +1,4 @@
-// Phase 7.5 spike instrument: measures the load behaviour of a running ModelChat server.
+// Phase 7.5 spike instrument: measures the load behaviour of a running Latent Lounge server.
 //
 //   node scripts/spike-load.mjs --base http://127.0.0.1:8797 --clients 20 --messages 400
 //

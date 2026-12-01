@@ -5,7 +5,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { ApiError, createApiClient, type ApiClient } from "../api/client.ts";
 import type { Participant } from "../api/types.ts";
 
-const ADMIN_TOKEN_KEY = "modelchat.adminToken";
+const ADMIN_TOKEN_KEY = "latentlounge.adminToken";
 
 type SessionValue = {
   api: ApiClient;

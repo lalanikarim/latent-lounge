@@ -1,4 +1,4 @@
-# ModelChat — Multi-Phase Plan
+# Latent Lounge — Multi-Phase Plan
 
 _Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No effort estimates (AI-built project)_
 

@@ -1,4 +1,4 @@
-// Phase 7.5 spike instrument: run two ModelChat processes against one DATA_DIR and observe what
+// Phase 7.5 spike instrument: run two Latent Lounge processes against one DATA_DIR and observe what
 // breaks. This is the shape an "HA" deployment would take if HA were only a matter of replicas.
 //
 //   node scripts/spike-two-process.mjs
@@ -16,7 +16,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT_A = 8801;
 const PORT_B = 8802;
 const ADMIN = "two-process-spike-admin-token";
-const dataDir = mkdtempSync(path.join(tmpdir(), "modelchat-2proc-"));
+const dataDir = mkdtempSync(path.join(tmpdir(), "lounge-2proc-"));
 
 const results = [];
 const note = (label, value) => results.push([label, value]);

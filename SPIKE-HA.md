@@ -1,6 +1,6 @@
 # Phase 7.5 — Postgres / HA spike: findings and go/no-go
 
-**Verdict: NO-GO on Postgres and on multi-process HA today.** What limits ModelChat is not the database,
+**Verdict: NO-GO on Postgres and on multi-process HA today.** What limits Latent Lounge is not the database,
 and moving to Postgres would cost the one component that cannot follow (pi-durable's storage backend has
 no shared-server implementation) while buying capacity we are nowhere near needing. Five concrete fixes
 stand between the current server and anything resembling a scale problem; four are cheap, one is a real
@@ -130,7 +130,7 @@ pi-durable owns agent state, and it is where HA would have to be won. Findings:
   MySQL.** There is a clean `Storage` interface, so writing one is possible — but the contract is not
   trivial: atomic multi-batch commits, immutable conversation/entry creation, and **globally monotonic id
   minting that stays correct across reopen**. That is a serious component to build and own, and every
-  ModelChat upgrade would depend on it staying compatible.
+  Latent Lounge upgrade would depend on it staying compatible.
 - **Two processes sharing one agent store**: no corruption, no duplicate replies — but the second process
   **never drains work it can see**. `pendingTurns` sat at 1 on the survivor while nothing ran for 25
   seconds (`spike-agent-ha.mjs`, `spike-failover.mjs`).

@@ -42,7 +42,7 @@ export type Principal = {
   readonly via: "session" | "admin-token" | "agent-token";
 };
 
-const COOKIE_NAME = "mc_session";
+const COOKIE_NAME = "ll_session";
 
 /** Signs and verifies `participant.signature` tokens. */
 /**

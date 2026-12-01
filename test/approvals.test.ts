@@ -22,7 +22,7 @@ let mock: MockOpenAI;
 let runtime: AgentRuntime | undefined;
 
 beforeEach(async () => {
-  dir = mkdtempSync(path.join(tmpdir(), "modelchat-approvals-"));
+  dir = mkdtempSync(path.join(tmpdir(), "lounge-approvals-"));
   db = new DatabaseSync(":memory:");
   migrate(db);
   store = new ChatStore(db);

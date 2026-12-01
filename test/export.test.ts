@@ -28,7 +28,7 @@ async function signIn(displayName: string): Promise<{ id: string; cookie: string
     body: JSON.stringify({ displayName }),
   });
   const token = ((await res.json()) as { token: string }).token;
-  const cookie = `mc_session=${token}`;
+  const cookie = `ll_session=${token}`;
   const me = ((await (await app.request("/session", { headers: { cookie } })).json()) as { participant: { id: string } }).participant;
   return { id: me.id, cookie };
 }
@@ -54,7 +54,7 @@ async function room(): Promise<{ id: string; alice: { id: string; cookie: string
 }
 
 beforeEach(() => {
-  dir = mkdtempSync(path.join(tmpdir(), "modelchat-export-"));
+  dir = mkdtempSync(path.join(tmpdir(), "lounge-export-"));
   db = new DatabaseSync(":memory:");
   migrate(db);
   store = new ChatStore(db);

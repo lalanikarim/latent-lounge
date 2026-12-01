@@ -83,7 +83,7 @@ describe("wake policy in the runtime", () => {
   let room: string;
 
   beforeEach(async () => {
-    dir = mkdtempSync(path.join(tmpdir(), "modelchat-wake-"));
+    dir = mkdtempSync(path.join(tmpdir(), "lounge-wake-"));
     db = new DatabaseSync(":memory:");
     migrate(db);
     store = new ChatStore(db);
@@ -172,7 +172,7 @@ describe("provenance depth", () => {
   let runtime: AgentRuntime | undefined;
 
   beforeEach(async () => {
-    dir = mkdtempSync(path.join(tmpdir(), "modelchat-depth-"));
+    dir = mkdtempSync(path.join(tmpdir(), "lounge-depth-"));
     db = new DatabaseSync(":memory:");
     migrate(db);
     store = new ChatStore(db);

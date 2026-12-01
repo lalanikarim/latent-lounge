@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 8831;
 const ADMIN = "durability-spike-admin-token";
-const dataDir = mkdtempSync(path.join(tmpdir(), "modelchat-durability-"));
+const dataDir = mkdtempSync(path.join(tmpdir(), "lounge-durability-"));
 const PAYLOAD_BYTES = Number(process.env.PAYLOAD ?? 240);
 const COUNT = Number(process.env.COUNT ?? 2000);
 

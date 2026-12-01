@@ -16,7 +16,7 @@ const API_PREFIXES = [
   "/stream",
 ];
 
-const target = process.env.MODELCHAT_API ?? "http://127.0.0.1:8787";
+const target = process.env.LATENT_LOUNGE_API ?? "http://127.0.0.1:8787";
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],

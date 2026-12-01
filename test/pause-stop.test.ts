@@ -51,7 +51,7 @@ async function startRuntime(extra: { recoverOnStart?: boolean } = {}): Promise<A
 }
 
 beforeEach(async () => {
-  dir = mkdtempSync(path.join(tmpdir(), "modelchat-control-"));
+  dir = mkdtempSync(path.join(tmpdir(), "lounge-control-"));
   db = new DatabaseSync(":memory:");
   migrate(db);
   store = new ChatStore(db);
@@ -300,7 +300,7 @@ describe("control over HTTP", () => {
 
     for (const route of ["pause", "resume", "stop"]) {
       expect((await app.request(`/agents/${agentId}/${route}`, { method: "POST" })).status).toBe(401);
-      expect((await app.request(`/agents/${agentId}/${route}`, { method: "POST", headers: { cookie: `mc_session=${token}` } })).status).toBe(403);
+      expect((await app.request(`/agents/${agentId}/${route}`, { method: "POST", headers: { cookie: `ll_session=${token}` } })).status).toBe(403);
     }
     expect((await asAdmin(app, "POST", "/agents/p_nobody/pause")).status).toBe(404);
 

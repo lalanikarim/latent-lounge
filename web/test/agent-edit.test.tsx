@@ -92,7 +92,7 @@ const waitFor = async (predicate: () => boolean): Promise<void> => {
 beforeEach(() => {
   document.body.innerHTML = "";
   sessionStorage.clear();
-  sessionStorage.setItem("modelchat.adminToken", "test-admin-token");
+  sessionStorage.setItem("latentlounge.adminToken", "test-admin-token");
 });
 
 describe("editing an existing agent", () => {

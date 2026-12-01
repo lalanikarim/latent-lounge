@@ -1,6 +1,6 @@
 # Onboarding
 
-For someone joining ModelChat with no context. Goal: running server, working mental model, and the
+For someone joining Latent Lounge with no context. Goal: running server, working mental model, and the
 conventions that will otherwise cost you a review cycle. The API tour lives in [README.md](README.md);
 operating a deployed instance lives in [RUNBOOK.md](RUNBOOK.md). This document is the map between them.
 
@@ -43,7 +43,7 @@ Without `ADMIN_TOKEN` the server starts but **the admin surface is disabled** â€
 approvals, no memory inspector. The startup banner says which you have:
 
 ```json
-{"msg":"modelchat listening","host":"127.0.0.1","port":8787,"dataDir":"./data","adminEnabled":true,"servingWebClient":false}
+{"msg":"latent lounge listening","host":"127.0.0.1","port":8787,"dataDir":"./data","adminEnabled":true,"servingWebClient":false}
 ```
 
 Without `SESSION_SECRET` each boot mints a random signing key, so every guest session dies on restart.
@@ -102,7 +102,7 @@ src/
   http/
     app.ts             all routes, auth wiring, SSE stream. Large on purpose: one place to audit
     auth.ts            session tokens (HMAC, expiring), admin bearer, agent credentials, Principal
-    agent-tokens.ts    digest-only storage for mc_agent_ credentials
+    agent-tokens.ts    digest-only storage for ll_agent_ credentials
     blobs.ts           content-addressed attachment storage with byte-sniffing
     export.ts          markdown transcripts; removals come through as tombstones, never originals
     bus.ts             in-process fan-out: messages, notices, conversation events
@@ -261,6 +261,7 @@ one. Read the row that matches your task.
 | `agent/runtime.ts` | Claims opened at accept time; impossible turns settle as "no reply" | Queued-but-unstarted triggers vanished on crash. Settling impossible ones stops recovery retrying them every boot forever |
 | `agent/approvals.ts` | `normalizeToolArguments()` handles string **and** object argument shapes | String arguments were treated as empty, so every gated call looked like it was asking for nothing |
 | `agent/fetch.ts` | Address validation inside the transport's `lookup` | DNS rebinding: check the resolved answer, not the hostname you asked about. Link-local and cloud metadata stay closed even with the dev flag |
+| storage names still spelled `modelchat.*` | entry type `modelchat.chat_turn`, extensions `modelchat-memory` / `modelchat-fetch`, signal `modelchat.approval*`, placeholder `modelchat-local` | These are rows inside `data/agents/agents.sqlite`, not branding. They kept their original spelling through the rename on purpose: changing one without migrating those rows splits existing transcripts from their own entry types. Either it is a code change and a data migration in the same commit, or it is nothing. |
 | `agent/runtime.ts` | wake filter runs in `handle()`, before any claim is opened | Skipping an agent must look identical to never having been asked: no claim, no turn, no debt. Doing it in the participation prompt instead would still spend a model call and a ledger row per message â€” which is the runaway cost being prevented |
 | `http/app.ts` | operator authority requires `via === "admin-token"`, not just `isAdmin` | Signing is the intent signal, and it is the only thing that puts text outside `<untrusted>`. Posting as operator also authors as the admin participant, so the route joins them rather than special-casing membership |
 | `agent/runtime.ts` | `<operator_directive>` swaps the wrapper, never the escaping | Trusting an author does not let them close their own tag and open a second region. Body escaping still kills `<`; only one real region per turn, asserted |

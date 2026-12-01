@@ -38,7 +38,7 @@ async function signIn(displayName: string): Promise<Session> {
     body: JSON.stringify({ displayName }),
   });
   const token = ((await res.json()) as { token: string }).token;
-  const cookie = `mc_session=${token}`;
+  const cookie = `ll_session=${token}`;
   const me = ((await (await app.request("/session", { headers: { cookie } })).json()) as { participant: { id: string } }).participant;
   const call = async (path: string, method: string, body?: unknown): Promise<Response> =>
     Promise.resolve(
@@ -78,7 +78,7 @@ async function scenario(): Promise<{ room: string; alice: Session; bob: Session;
 }
 
 beforeEach(async () => {
-  dir = mkdtempSync(path.join(tmpdir(), "modelchat-moderation-"));
+  dir = mkdtempSync(path.join(tmpdir(), "lounge-moderation-"));
   db = new DatabaseSync(":memory:");
   migrate(db);
   store = new ChatStore(db);
@@ -418,7 +418,7 @@ describe("stream propagation of moderation events", () => {
 
 describe("agents and moderation", () => {
   it("never grants moderation through an agent credential, even for the agent's own message", async () => {
-    // Agents participate; they do not police. The principal behind `mc_agent_...` is never a moderator.
+    // Agents participate; they do not police. The principal behind `ll_agent_...` is never a moderator.
     const { room, alice, messageId } = await scenario();
     const agent = store.createAgent({ displayName: "Nova", persona: "", baseUrl: "http://127.0.0.1:9/v1", modelId: "m" }).participant;
     store.join(agent.id, room);

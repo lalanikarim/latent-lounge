@@ -1,4 +1,4 @@
-// Phase 7.5 spike instrument: can two ModelChat processes share the *durable agent* half?
+// Phase 7.5 spike instrument: can two Latent Lounge processes share the *durable agent* half?
 //
 // The chat log is one thing; pi-durable owns the agent half, and that is where concurrent ownership
 // would actually matter. This starts a real agent (backed by a scripted OpenAI-compatible endpoint),
@@ -16,7 +16,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT_A = 8841;
 const PORT_B = 8842;
 const ADMIN = "agent-ha-spike-admin-token";
-const dataDir = mkdtempSync(path.join(tmpdir(), "modelchat-agent-ha-"));
+const dataDir = mkdtempSync(path.join(tmpdir(), "lounge-agent-ha-"));
 
 function start(port, stderr) {
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(ROOT, "src/main.ts")], {

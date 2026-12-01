@@ -1,6 +1,6 @@
 // Phase 7.5 spike instrument: how complete is crash-resume for agent turns in ONE process?
 //
-// ModelChat promises exactly-once replies and durable resume (SPEC §4). This measures what actually
+// Latent Lounge promises exactly-once replies and durable resume (SPEC §4). This measures what actually
 // survives a SIGKILL between "message accepted" and "agent replied": queue several slow turns, kill the
 // process mid-flight, restart it, and count how many of the queued turns eventually run — and whether any
 // runs twice.
@@ -14,7 +14,7 @@ import { startMockOpenAI } from "../test/support/mock-openai.ts";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 8861;
 const ADMIN = "resume-spike-admin-token";
-const dataDir = mkdtempSync(path.join(tmpdir(), "modelchat-resume-"));
+const dataDir = mkdtempSync(path.join(tmpdir(), "lounge-resume-"));
 const TRIGGERS = Number(process.env.TRIGGERS ?? 4);
 
 function start(sink) {
