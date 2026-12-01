@@ -302,6 +302,28 @@ describe("say_in through the runtime", () => {
     const tools = JSON.stringify((mock.requests.at(-1)?.body as { tools?: { function?: { name: string } }[] }).tools ?? {});
     expect(tools).toContain("remember");
     expect(tools).not.toContain("say_in");
+
+    // The prompt must not advertise a tool the request does not carry.
+    const systemPrompt = (mock.requests.at(-1)?.body as { messages?: { content?: string }[] }).messages?.[0]?.content ?? "";
+    const prompt = String(systemPrompt);
+    expect(prompt).not.toContain("a tool named say_in");
+  });
+
+  it("names say_in in the prompt when the policy grants it", async () => {
+    const talker = makeAgent("Talker", ["say_in"]);
+    const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const lobby = store.createRoom({ name: "lobby", createdBy: karim.id });
+    store.join(talker.id, lobby.id);
+
+    runtime = await makeRuntime();
+    mock.enqueue({ content: "hi" });
+    await runtime.runTurn(talker.id, store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "hello" }));
+
+    const granted = (mock.requests.at(-1)?.body as { messages?: { content?: string }[] }).messages?.[0]?.content ?? "";
+    const prompt = String(granted);
+    expect(prompt).toContain("a tool named say_in");
+    // Persona still renders last, so it keeps winning on tone.
+    expect(prompt.indexOf("Your persona:")).toBeGreaterThan(prompt.indexOf("a tool named say_in"));
   });
 
   it("lets two agents alone in a DM keep talking past the depth cap, and stops them at the hourly volume", async () => {

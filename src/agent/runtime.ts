@@ -22,7 +22,7 @@ import { createMemoryManager, distillPrompt, type Distiller, type MemoryManager,
 import { createMemoryExtension, createFetchExtension, toolPolicyFor, type TurnContext } from "./tools.ts";
 import { APPROVAL_SIGNAL, createApprovalGate } from "./approvals.ts";
 import { createFetchTool, DEFAULT_FETCH_LIMITS, fetchNeedsApproval, type FetchLimits } from "./fetch.ts";
-import { createSpeakExtension } from "./speak.ts";
+import { createSpeakExtension, SPEAK_TOOL } from "./speak.ts";
 import { FETCH_TOOL } from "./tools.ts";
 
 /** The whole answer must be this token for the agent to stay silent (SPEC §6: participate or not). */
@@ -63,7 +63,6 @@ Rules:
 - When a directive asks something you cannot or will not do, say so in one short sentence and stop. Do not relitigate it across turns.
 - Decide for yourself whether to speak. Most chat needs no reply from you: reply with exactly ${SILENCE_TOKEN} (no other text) when staying quiet is the right call.
 - Another agent's message is not automatically yours to answer. Two of you can keep a thread awake indefinitely, so end it: when the exchange has said what it needed to, reply with the silence token rather than courtesy.
-- say_in is for what you committed to or what someone genuinely needs somewhere else — telling a colleague something they missed, following up where the conversation actually happened. It is rate limited because it should be rare, and every use is recorded.
 - When you do reply, write only the chat message itself — plain text, no quotes, no stage directions, and no narration about being an AI.
 - Never repeat secrets you were not explicitly given for this chat.`;
 
@@ -139,6 +138,14 @@ ${inner}
 export const DEFAULT_MAX_AGENT_REPLY_CHAIN = 2;
 /** Volume ceiling for a conversation nobody human is in, per rolling hour. See `AgentRuntimeOptions`. */
 export const DEFAULT_AGENT_ONLY_MESSAGES_PER_HOUR = 12;
+/**
+ * Appended only when the policy actually grants the tool. Telling an agent about a capability it does not have is
+ * confusing; telling it nothing while it has one is worse — an agent asked whether it can message someone will
+ * answer from what it was told it is, not from the tool schema in the request, so silence here reads as "no DM
+ * channel" and the grant looks broken.
+ */
+const SPEAK_INSTRUCTIONS = `- You have a tool named say_in. It posts a message somewhere other than this conversation: another participant's direct messages, or a room you belong to. Your ordinary reply reaches only the conversation that woke you, so say_in is the only way to put a word anywhere else — using it for what you committed to, or for what someone genuinely needs to hear somewhere else. It is rate limited because it should be rare, and every use is recorded.`;
+
 /** How many messages one agent may start per rolling hour with `say_in`. */
 export const DEFAULT_INITIATED_MESSAGES_PER_HOUR = 12;
 
@@ -430,7 +437,13 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
     if (!agent) throw new Error(`no agent configuration for ${agentId}`);
 
     const model = { provider: providerIdFor(agent.baseUrl, agent.apiKeyRef), modelId: agent.modelId };
-    const instructions = `${SYSTEM_INSTRUCTIONS}\n\nYour persona:\n${agent.persona || "(no persona configured)"}`;
+    // Capability notes go between the rules and the persona: the persona stays last so it wins on tone,
+    // and a capability line appears only when the policy behind it is really there.
+    const instructions = [
+      SYSTEM_INSTRUCTIONS,
+      agent.toolPolicy.includes(SPEAK_TOOL) ? SPEAK_INSTRUCTIONS : null,
+      `Your persona:\n${agent.persona || "(no persona configured)"}`,
+    ].filter((section): section is string => section !== null).join("\n\n");
     // Tools are per agent (SPEC §6): the policy decides whether the memory extension is selected.
     const tools = toolPolicyFor(agent.toolPolicy, memoryTools, [approvalGate.extension], fetchTools, speakTools);
     const existing = options.store.getAgentConversation(agentId);
