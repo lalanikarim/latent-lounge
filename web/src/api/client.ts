@@ -1,7 +1,7 @@
 // Thin typed fetch wrapper. The guest session rides an HttpOnly cookie, so every request is sent
 // with `credentials: "include"`; admin calls additionally carry the shared bearer token, which the
 // server checks before the cookie and resolves to the admin participant.
-import type { AgentTokenRecord, ApprovalRecord, Attachment, Agent, AgentConfig, Conversation, MemoryView, Message, Participant, Room } from "./types.ts";
+import type { AgentPatch, AgentTokenRecord, ApprovalRecord, Attachment, Agent, Conversation, MemoryView, Message, Participant, Room } from "./types.ts";
 
 export class ApiError extends Error {
   constructor(
@@ -145,7 +145,7 @@ export function createApiClient(options: ClientOptions = {}) {
     agents: async () => (await request<{ agents: Agent[] }>("/agents", { admin: true })).agents,
     createAgent: (input: NewAgentInput) =>
       request<{ participant: Participant; agent: unknown }>("/agents", { method: "POST", body: JSON.stringify(input), admin: true }),
-    updateAgent: (id: string, patch: Partial<AgentConfig>) => request<{ agent: unknown }>(`/agents/${id}`, { method: "PATCH", body: JSON.stringify(patch), admin: true }),
+    updateAgent: (id: string, patch: AgentPatch) => request<{ agent: unknown }>(`/agents/${id}`, { method: "PATCH", body: JSON.stringify(patch), admin: true }),
     deleteAgent: (id: string) => request<{ ok: boolean }>(`/agents/${id}`, { method: "DELETE", admin: true }),
     /** Hold an agent: no new turns start, and nothing is owed for what it skips while held. */
     pauseAgent: (id: string) => request<{ ok: boolean; pausedAt: string | null }>(`/agents/${id}/pause`, { method: "POST", admin: true }),

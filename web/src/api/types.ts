@@ -62,6 +62,25 @@ export type AgentSummary = {
   paused: boolean;
 };
 
+/**
+ * What `PATCH /agents/:id` accepts. Deliberately its own type rather than `Partial<AgentConfig>`: the
+ * display name lives on the participant and is editable, while a full config carries fields (`createdAt`,
+ * `participantId`) that a patch must never send.
+ */
+export type AgentPatch = {
+  displayName?: string;
+  avatarUrl?: string | null;
+  persona?: string;
+  baseUrl?: string;
+  modelId?: string;
+  apiKeyRef?: string | null;
+  temperature?: number | null;
+  maxOutputTokens?: number | null;
+  toolPolicy?: string[];
+  fetchAllowlist?: string[];
+  enabled?: boolean;
+};
+
 export type AgentConfig = {
   participantId: string;
   persona: string;

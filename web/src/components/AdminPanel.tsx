@@ -174,7 +174,10 @@ function PeopleTab({ onChanged }: { onChanged: () => void }): JSX.Element {
 
 function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => void }): JSX.Element {
   const { api } = useSession();
-  const [draft, setDraft] = useState<NewAgentInput | null>(null);
+  // The draft carries the id it edits (null for a new agent). Keeping that identity out of the form
+  // value is what previously let "Edit Nova" create a second Nova: the form only ever knew how to make
+  // an agent, never which one to change.
+  const [draft, setDraft] = useState<{ input: NewAgentInput; editingId: string | null } | null>(null);
   const [keysFor, setKeysFor] = useState<Agent | null>(null);
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -274,7 +277,7 @@ function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => vo
                     {agent.enabled ? "disable" : "enable"}
                   </button>
                   <button
-                    onClick={() => agent.config && setDraft({ ...toDraft(agent) })}
+                    onClick={() => agent.config && setDraft({ input: toDraft(agent), editingId: agent.participantId })}
                     className="rounded border border-line px-2 py-1 text-xs text-muted hover:text-ink"
                   >
                     edit
@@ -299,12 +302,13 @@ function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => vo
       {keysFor !== null ? <TokensPanel key={keysFor.participantId} agent={keysFor} onClose={() => setKeysFor(null)} /> : null}
 
       {draft === null ? (
-        <button onClick={() => setDraft(emptyDraft())} className="mt-4 rounded-lg bg-accent px-3 py-2 text-sm font-medium text-black">
+        <button onClick={() => setDraft({ input: emptyDraft(), editingId: null })} className="mt-4 rounded-lg bg-accent px-3 py-2 text-sm font-medium text-black">
           New LLM user
         </button>
       ) : (
         <AgentForm
-          draft={draft}
+          draft={draft.input}
+          editingId={draft.editingId}
           onCancel={() => setDraft(null)}
           onSaved={() => {
             setDraft(null);
@@ -316,7 +320,18 @@ function AgentsTab({ agents, onChanged }: { agents: Agent[]; onChanged: () => vo
   );
 }
 
-function AgentForm({ draft, onCancel, onSaved }: { draft: NewAgentInput; onCancel: () => void; onSaved: () => void }): JSX.Element {
+function AgentForm({
+  draft,
+  editingId,
+  onCancel,
+  onSaved,
+}: {
+  draft: NewAgentInput;
+  /** The agent being changed, or null when this form is creating one. */
+  editingId: string | null;
+  onCancel: () => void;
+  onSaved: () => void;
+}): JSX.Element {
   const { api } = useSession();
   const [value, setValue] = useState<NewAgentInput>(draft);
   const [models, setModels] = useState<DiscoveredModel[]>([]);
@@ -343,7 +358,23 @@ function AgentForm({ draft, onCancel, onSaved }: { draft: NewAgentInput; onCance
     setBusy(true);
     setError(null);
     try {
-      await api.createAgent(value);
+      if (editingId === null) {
+        await api.createAgent(value);
+      } else {
+        // An explicit patch: editing must never send the fields that identify or gate an agent, and
+        // `null` is meaningful here (clear the credential ref), so it is passed through rather than omitted.
+        await api.updateAgent(editingId, {
+          displayName: value.displayName,
+          persona: value.persona,
+          baseUrl: value.baseUrl,
+          modelId: value.modelId,
+          apiKeyRef: value.apiKeyRef ?? null,
+          temperature: value.temperature ?? null,
+          maxOutputTokens: value.maxOutputTokens ?? null,
+          toolPolicy: value.toolPolicy ?? [],
+          fetchAllowlist: value.fetchAllowlist ?? [],
+        });
+      }
       onSaved();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "save failed");
@@ -354,7 +385,7 @@ function AgentForm({ draft, onCancel, onSaved }: { draft: NewAgentInput; onCance
 
   return (
     <div className="mt-5 rounded-xl border border-line bg-surface p-4">
-      <h3 className="text-sm font-semibold">{draft.displayName === "" ? "New LLM user" : `Edit ${draft.displayName}`}</h3>
+      <h3 className="text-sm font-semibold">{editingId === null ? "New LLM user" : `Edit ${draft.displayName}`}</h3>
       <div className="mt-3 grid gap-3 md:grid-cols-2">
         <Field label="Display name">
           <input className={inputClass} value={value.displayName} onChange={(event) => setValue({ ...value, displayName: event.target.value })} />
@@ -417,6 +448,12 @@ function AgentForm({ draft, onCancel, onSaved }: { draft: NewAgentInput; onCance
         ) : null}
         <Field label="Persona" wide>
           <textarea rows={3} className={inputClass} value={value.persona} onChange={(event) => setValue({ ...value, persona: event.target.value })} />
+          {editingId !== null ? (
+            <p className="mt-1.5 text-xs text-muted">
+              Applies from this agent&apos;s next message. Turns already in its conversation keep the wording they were written with — a persona is part of
+              the transcript, not a filter applied afterwards.
+            </p>
+          ) : null}
         </Field>
       </div>
 
