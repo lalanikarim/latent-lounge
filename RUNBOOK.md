@@ -49,22 +49,39 @@ $DATA_DIR/blobs/               # uploaded attachments, by content hash (only if 
 Both run in WAL mode with foreign keys on. The message log is append-only (enforced by triggers);
 nothing in it is ever compacted — agent context compaction happens separately from it.
 
-You will find the project's original name inside `agents.sqlite`, and nowhere else — `chat.sqlite` has no
-legacy strings at all. Three families, all written by our own code:
+Several strings inside `agents.sqlite` are identities the runtime writes, not labels it displays. They now carry
+the product's name, which took a data migration to arrange:
 
 | String | Where it lands | Volume |
 | --- | --- | --- |
-| `modelchat.chat_turn` | `entries.record`, the `kind` of each injected chat turn (provenance lives in its `data`) | one row per handled turn, forever |
-| `modelchat-memory`, `modelchat-fetch`, `modelchat-approvals` | `document_revisions.content`, inside each agent's `pi.agent` snapshot: `"extensions":{"add":[…],"remove":[…]}` | one base revision per agent |
-| `mc_<hash>` provider ids | `pi.provider` documents, and referenced by the model block of `pi.agent`. Derived from `baseUrl\|apiKeyRef`, prefix in `src/agent/models.ts` | one per distinct endpoint+credential pair |
+| `latentlounge.chat_turn` | `entries.record`, the `kind` of each injected chat turn (provenance lives in its `data`) | one row per handled turn, forever |
+| `latentlounge-memory`, `latentlounge-fetch`, `latentlounge-approvals` | `document_revisions.content`, inside each agent's `pi.agent` snapshot: `"extensions":{"add":[…],"remove":[…]}` | one base revision per agent |
+| `ll_<hash>` provider ids | the model block of every assistant entry **and** of `pi.agent`; also part of pi-ai's `provider/modelId` registry keys. Derived from `baseUrl\|apiKeyRef`, prefix in `src/agent/models.ts` | one per distinct endpoint+credential pair |
 
-Not present in this deployment, though the names are in the code: the approval signal `modelchat.approval`
-and its deadline memos (nothing has been parked since the reset), and `modelchat-local` plus the
-`source: "modelchat"` label (they only apply to keyless endpoints; every current agent has a real key).
+A deployment older than those names still holds `modelchat.*` and `mc_<hash>` rows. Bring it forward like this:
 
-These strings are stored data, not branding, so they kept their spelling through the rename. Grepping a
-database for `modelchat` is expected; renaming one in code without rewriting those rows is not — it separates
-transcripts from their own entry types and agent snapshots from the extensions they selected.
+```bash
+# 1. Back up both databases, then stop the server. The script takes an immediate write lock and refuses to
+#    race a running process, so "stop" is not a suggestion.
+sqlite3 "$DATA_DIR/chat.sqlite"        "VACUUM INTO '/backups/chat-$(date +%F).sqlite'"
+sqlite3 "$DATA_DIR/agents/agents.sqlite" "VACUUM INTO '/backups/agents-$(date +%F).sqlite'"
+
+# 2. Look, then do. Dry run is the default.
+node scripts/migrate-legacy-names.mjs --data-dir "$DATA_DIR"
+node scripts/migrate-legacy-names.mjs --data-dir "$DATA_DIR" --apply
+
+# 3. Start the build that expects the new names, and post one message per agent.
+```
+
+Resolve pending tool approvals before step 2: a call parked under `modelchat.approval` waits on a signal key the
+migration renames, and the script checks for open calls rather than migrating one into silence. It is idempotent,
+it refuses to write if any row would still carry a legacy identifier (reporting those rows with context instead
+of guessing at them), leans on the columns' own `json_valid` CHECK constraints to reject malformed output, and
+runs `integrity_check` before committing.
+
+Verified end to end rather than assumed: migrated copy, second server booted against it, agent replied, and its
+`remember` tool stored a marker — which is the check that matters, because an extension whose name no longer
+matches a snapshot is not an error, it is just quietly absent.
 
 To back up consistently, take both files together while writers are quiet:
 

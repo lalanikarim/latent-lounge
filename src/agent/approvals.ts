@@ -13,11 +13,13 @@ import type { ChatStore, ToolCallRecord } from "../store/index.ts";
 /**
  * The decision on one parked call. `note` is shown to the model when the call is refused.
  *
- * Signal and memo names here key durable records (a parked task's deadline memo among them), so they kept
- * their original spelling through the rename like the other stored identifiers.
+ * Signal and memo names here key durable records, which makes them the one renamed identifier that can be
+ * actively in use at the moment of a migration: a call parked under the old signal name would wait on a key
+ * this build no longer delivers to. So migrate with nothing parked — the migration script checks for open
+ * tool calls and refuses otherwise, and `APPROVAL_TIMEOUT_MINUTES` bounds how long waiting is ever an option.
  */
 export const APPROVAL_SIGNAL = defineSignal({
-  name: "modelchat.approval",
+  name: "latentlounge.approval",
   version: 1,
   schema: obj({ allow: bool(), note: str() }),
 });
@@ -86,7 +88,7 @@ export function normalizeToolArguments(value: unknown): Record<string, unknown> 
  */
 export function createApprovalGate(deps: ApprovalGateDeps): ApprovalGate {
   const extension = defineExtension({
-    name: "modelchat-approvals",
+    name: "latentlounge-approvals",
     hooks: [
       hook(ToolTask, {
         async beforeTool(call, api, context) {
@@ -137,7 +139,7 @@ export function createApprovalGate(deps: ApprovalGateDeps): ApprovalGate {
           }
 
           // Still waiting. One deadline per question, memoized so a wake does not extend it.
-          const until = await api.memo(`modelchat.approval.until.${taskId}`, api.now() + deps.timeoutMs, context);
+          const until = await api.memo(`latentlounge.approval.until.${taskId}`, api.now() + deps.timeoutMs, context);
           return { sleep: { signals: [APPROVAL_SIGNAL.key(taskId)], until } };
         },
 

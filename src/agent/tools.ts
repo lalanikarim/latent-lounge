@@ -6,9 +6,11 @@ import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import { FETCH_TOOL } from "./fetch.ts";
 
-// Extension names below are recorded in durable transcripts, so they survived the rename from ModelChat on
-// purpose; changing them is a data migration, not a find-and-replace. See CHAT_TURN_ENTRY in runtime.ts.
-export const MEMORY_EXTENSION = "modelchat-memory";
+// Extension names below are recorded in each agent's durable snapshot (`"extensions":{"add":[…],"remove":[…]}`),
+// so an existing deployment selects them by string. Renaming here without rewriting those rows leaves an agent
+// asking for an extension that never registers — silently, since a missing extension is not an error.
+// `scripts/migrate-legacy-names.mjs` is what keeps the two in step.
+export const MEMORY_EXTENSION = "latentlounge-memory";
 export const REMEMBER_TOOL = "remember";
 export { FETCH_TOOL };
 
@@ -80,7 +82,7 @@ export function createMemoryExtension(deps: RememberDeps) {
  * The fetch tool in its own extension, so granting `remember` never quietly grants a browser. Like the
  * memory extension it is built per runtime and selected by each agent's policy.
  */
-export const FETCH_EXTENSION = "modelchat-fetch";
+export const FETCH_EXTENSION = "latentlounge-fetch";
 
 export function createFetchExtension(fetchTool: ReturnType<typeof defineTool>) {
   return { extension: defineExtension({ name: FETCH_EXTENSION, tools: [fetchTool] }), fetchTool };
