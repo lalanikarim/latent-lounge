@@ -93,6 +93,25 @@ Consequences worth knowing:
 - Deliberate silence (`NO_REPLY`) settles the claim as answered with no reply message; it is not
   retried.
 
+### Shutdown is bounded at five seconds
+
+`SIGTERM`/`SIGINT` stop taking turns, close the listener, hang up on open SSE streams, and close the
+database — with a deadline. If that ever overruns you see:
+
+```
+[modelchat] SIGTERM: still closing after 5000ms — forcing exit (unflushed work resumes on next boot)
+```
+
+and the process leaves with a non-zero status. That is intentional and safe: open reply claims are
+recovered on the next boot exactly as they are after a crash, so a forced exit costs an in-flight answer,
+not history.
+
+Before this, shutdown could log `closing` and then wait forever. The listener was already gone, so the
+port looked free while the old process still held the data directory — which is how you end up running two
+servers against one SQLite file, or orphaning a process that only `kill -9` reaches. Long-lived SSE
+streams were the wedge: `server.close()` waits for connections to drain, and a stream ends only when the
+browser does. Sending the signal a second time exits immediately.
+
 ## Pausing and stopping agents
 
 Both are admin operations (`POST /agents/:id/pause|resume|stop`, and buttons under **Administration →
