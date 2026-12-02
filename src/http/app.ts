@@ -135,6 +135,8 @@ const MessageBody = z.object({
 });
 
 const ModeratorBody = z.object({ moderator: z.boolean() });
+// Same shape the guest sign-up accepts, so a renamed handle is no longer allowed than a freshly chosen one.
+const DisplayNameBody = z.object({ displayName: z.string().trim().min(1).max(40) });
 const RemovalBody = z.object({ reason: z.string().trim().max(500).default("") });
 const RenameBody = z.object({ name: z.string().trim().min(1).max(80) });
 
@@ -419,6 +421,37 @@ export function createApp(deps: AppDeps): Hono {
     const target = c.req.param("id");
     if (!store.getParticipant(target)) throw new HttpError(404, "no such participant");
     store.setParticipantModerator(target, body.moderator);
+    return c.json({ participant: store.getParticipant(target) });
+  });
+
+  /**
+   * Rename a participant. This exists because a display name is how everybody else addresses someone, and an
+   * identity can outlive the browser that chose it — a guest session on a machine that is gone leaves a handle no
+   * longer belongs to anybody, and two people named `Karim` make every private message ambiguous. Admin-only:
+   * nobody renames the person they are talking to.
+   *
+   * History is not rewritten. Messages carry the name their author held when they were written, so "who called
+   * themselves what in December" stays answerable; what changes immediately is resolution — the member list, the
+   * sidebar, and which participant a `say_in` reaches.
+   */
+  app.patch("/participants/:id/display-name", async (c) => {
+    const admin = requireAdmin(c, auth());
+    const body = await parseBody(c, DisplayNameBody, config.MAX_BODY_BYTES);
+    const target = c.req.param("id");
+    const person = store.getParticipant(target);
+    if (!person) throw new HttpError(404, "no such participant");
+    if (person.displayName === body.displayName) return c.json({ participant: person });
+
+    store.renameParticipant(target, body.displayName);
+    console.warn(
+      JSON.stringify({
+        msg: "participant_renamed",
+        adminParticipantId: admin.participantId,
+        participantId: target,
+        from: person.displayName,
+        to: body.displayName,
+      }),
+    );
     return c.json({ participant: store.getParticipant(target) });
   });
 

@@ -168,6 +168,13 @@ export function createApiClient(options: ClientOptions = {}) {
         body: JSON.stringify({ moderator }),
         admin: true,
       })).participant,
+    /** Admin-only: change what a participant is called from now on. History keeps the name it was written with. */
+    renameParticipant: async (participantId: string, displayName: string) =>
+      (await request<{ participant: Participant }>(`/participants/${participantId}/display-name`, {
+        method: "PATCH",
+        body: JSON.stringify({ displayName }),
+        admin: true,
+      })).participant,
     removeMessage: (messageId: number, reason = "") =>
       request<{ message: Message }>(`/messages/${messageId}/removal`, { method: "POST", body: JSON.stringify({ reason }) }),
     restoreMessage: (messageId: number) => request<{ message: Message }>(`/messages/${messageId}/removal`, { method: "DELETE" }),

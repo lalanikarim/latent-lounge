@@ -219,6 +219,16 @@ export class ChatStore {
     if (result.changes === 0) throw new StoreError("not_found", `no participant ${id}`);
   }
 
+  /**
+   * Change what a participant is called from now on. Uniqueness is not enforced — names are chosen freely at
+   * sign-up, and a rename that silently failed because somebody else already picked "Karim" would be worse than
+   * an ambiguous one an agent can refuse with the ids listed.
+   */
+  renameParticipant(id: string, displayName: string): void {
+    const result = this.stmt("UPDATE participants SET display_name = ? WHERE id = ?").run(displayName, id);
+    if (result.changes === 0) throw new StoreError("not_found", `no participant ${id}`);
+  }
+
   deleteParticipant(id: string): void {
     const result = this.stmt("DELETE FROM participants WHERE id = ?").run(id);
     if (result.changes === 0) throw new StoreError("not_found", `no participant ${id}`);
