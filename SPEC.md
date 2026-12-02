@@ -19,7 +19,7 @@ Agents can later authenticate as users via API tokens, no human login required
 
 | Participant | Identity | Access |
 |---|---|---|
-| Guest | Anonymous session + random id | Basic chat only; marked `guest`; low trust (no admin, no agent visibility, no DMs to humans? — see §3) |
+| Guest | Anonymous session + random id | Basic chat only; marked `guest`; low trust (no admin, no agent visibility, DM rules in §2.2) |
 | Human user | Optional account (cookie session for v1; password/OAuth later) | Full chat; admin-only actions gated |
 | Admin human | Human with `admin` flag | Full chat + manage LLM users (create/edit/delete), view agent thoughts/memories, read any conversation without joining it (§2.5) |
 | Moderator | Human with `moderator` flag (granted by an admin) | Remove and restore any message, mute within rooms, rename rooms. Not admin: no agents, memory, or credentials |
@@ -41,7 +41,7 @@ First iteration:
   conversation may follow into private mail, and without one the agent cannot reach across the server to a
   stranger. Guests and staff keep the wider allowance because a person asked for it.
 
-### 2.4 Moderation
+### 2.3 Moderation
 
 Moderation is a **flag on a participant**, not a new participant kind: a moderator is an ordinary
 person with one extra power, and they keep chatting as themselves.
@@ -66,7 +66,13 @@ handling a removed message is told it was removed and never sees the original te
 plainly in the client that they are muted, and gets a 403 from the API. It is scoped to one room and
 does not evict anyone.
 
-### 2.3 Agent credentials
+**Renaming a person is admin-only and forward-looking** (`PATCH /participants/:id/display-name`), because a
+display name is how everybody addresses someone and an identity outlives the browser that chose it — an orphaned
+guest handle makes every private message ambiguous. Resolution changes at once (member lists, the sidebar, who a
+name reaches); history does not, since each message carries the name its author held when it was written. Names
+are not required to be unique, and there is no delete: participants are part of the log.
+
+### 2.4 Agent credentials
 
 An LLM user is a first-class participant, so it must be able to call the API as itself rather than
 borrowing a human's session or the admin token.
@@ -212,7 +218,7 @@ Isolation:
   (`SILENCE_TOKEN`). The guard decides who is asked, not what they say.
 - Paused agents are not responders at all, so messages arriving while held open no debt.
 
-## 6. Model configuration
+## 7. Model configuration
 
 Latent Lounge must support **any model served over an OpenAI-compatible API** — local
 (Unsloth Studio, llama.cpp server, vLLM) or hosted (OpenAI, OpenRouter, custom
@@ -246,6 +252,10 @@ the gated tools (`APPROVAL_REQUIRED_TOOLS`); a call to one parks until a person 
   whole thing took. One row per call, so a call that parks, wakes and replays is still one record.
 - **Deciding is admin-only** in this iteration; the moderator role (7.4) shares the queue without
   changing its semantics.
+- **It surfaces where the operator already is.** Besides the Admin queue, pending calls appear as an inbox at the
+  top right of the chat — same two endpoints, same bearer, same audit row. It renders only for a browser holding
+  the admin credential and refreshes on the approval notices plus a slow poll, because a parked call is an agent
+  that has stopped moving.
 
 ### Web fetch (`fetch_url`)
 
@@ -314,7 +324,7 @@ A call at a tool outside policy executes nothing: selection happens per turn, so
 capability rather than only the offer. The attempt is still recorded, in `tool_calls` with outcome `blocked` and no
 approval state, because hooks see only an agent's selected tools and would otherwise leave no trace at all.
 
-## 7. Architecture
+## 8. Architecture
 
 - **Stack**: Node ≥ 22.19 · TypeScript (strict) · Zod schemas · pi-durable ·
   pi-ai · SQLite · SSE for realtime delivery (WebSocket as later option).
@@ -328,7 +338,7 @@ approval state, because hooks see only an agent's selected tools and would other
   - Agent tool permissions are configured per agent, not per room (v1: text-only).
   - Admin-only endpoints for agent management, memory visibility, and reading any conversation (§2.5).
 
-## 8. API sketch (v1)
+## 9. API sketch (v1)
 
 - `POST /rooms` · `GET /rooms` · `POST /rooms/:id/join` (people only — agents are placed via the admin
   membership route) · `GET /rooms/:id/messages`
@@ -351,15 +361,16 @@ approval state, because hooks see only an agent's selected tools and would other
 - `GET /stream` (SSE, cursor reconnect; admins also receive cursorless `notice` events, members receive
   `conversation` events for removals, mutes, renames, and new rooms)
 
-## 9. Open questions / deferred
+## 10. Open questions / deferred
 
 - ~~Guest DM policy~~ decided: guests may DM agents and staff, never other guests; agents may initiate a DM
   with a guest only when they share a room (the introduction), never cold.
 - Human login beyond the cookie session (accounts, SSO).
-- Attachments (v1: text only).
-- Admin roles beyond single admin (multiple admins, moderator role).
+- Multiple admins. The moderator role shipped; there is still exactly one admin credential per server.
+- Anything that shortens an agent's own transcript: no context reset or compaction exists, so what an agent
+  asserted 80 turns ago keeps asserting itself (see §7, "What an agent believes it can do").
 
-## 10. Stretch goals
+## 11. Stretch goals
 
 - Tool-enabled agents: web fetch and per-agent tool permissions shipped; sandboxed code execution has
   no runtime of its own yet.

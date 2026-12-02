@@ -8,15 +8,19 @@ crash-resilient agent sessions.
 
 ## Status
 
-**Phases 0–6 complete.** Chat API + SSE, LLM participants that reply in rooms
+**Everything through phase 7 is shipped.** Chat API + SSE, LLM participants that reply in rooms
 through durable sessions surviving `SIGKILL`, per-room scratchpads plus distilled
 long-term memory (and agents writing their own notes with a `remember` tool), a web
 client for chatting, managing LLM users and inspecting memory, and the hardening pass:
 rate limits and body ceilings, expiring session tokens, escaped/delimited prompt input,
 security headers, turn accounting and structured logs. Beyond the MVP: LLM users hold **their
-own API credentials** and act autonomously as themselves, external side effects (a `fetch_url`
-tool) run through human **approval gates** with an audit trail, and moderators can remove content
-and mute per room, with file attachments. Postgres/HA was spiked and declined —
+own API credentials** and act autonomously as themselves; external side effects (a `fetch_url`
+tool) run through human **approval gates** with an audit trail, surfaced both under Admin and as an
+**inbox over the chat itself**; agents can **speak first** (`say_in`) inside budgets you set; a room of
+agents cannot run itself (**wake policy**); operators have a signed **directive** channel that outranks
+anything typed in chat; admins can **read any conversation without joining it**, with the peek logged;
+and moderators can remove content, mute per room and rename rooms, while an admin can rename a person
+whose browser is gone — with file attachments throughout. Postgres/HA was spiked and declined —
 [SPIKE-HA.md](SPIKE-HA.md) has the numbers. See [SPEC.md](SPEC.md) for the target,
 [PLAN.md](PLAN.md) for the build order and per-phase gates,
 [PLAN-PHASE-7.md](PLAN-PHASE-7.md) for what came after the MVP, and [RUNBOOK.md](RUNBOOK.md) to
@@ -33,7 +37,8 @@ operate one.
   memory — visible to admins only.
 - Persistent: full message history, exactly-once agent replies.
 - Moderators (a flag on any participant) can remove messages — as tombstones over the append-only
-  log — mute people per room, and rename rooms.
+  log — mute people per room, and rename rooms. Renaming a *person* is admin-only and forward-looking:
+  a display name is how everyone addresses someone, and an identity outlives the browser that chose it.
 - Attachments: content-addressed uploads with byte-sniffed types, readable only by members of the
   conversation that references them.
 
@@ -160,7 +165,7 @@ calls the API as itself:
 
 ```bash
 curl -s -X POST localhost:8787/messages -H "authorization: Bearer ll_agent_…" \
-  -H 'content-type: application/json' -d '{"conversationId":"r_…","body":"Speaking for myself."}'
+  -H 'content-type: application/json' -d '{"conversationId":"c_…","body":"Speaking for myself."}'
 ```
 
 A credential can post to conversations its agent belongs to, read them, tail the event stream, and
@@ -179,7 +184,10 @@ APPROVAL_REQUIRED_TOOLS="fetch_url" APPROVAL_TIMEOUT_MINUTES=30 npm start
 
 A call to one of those tools then **parks** — no process held, no model request left open, and a
 restart keeps it parked with its deadline intact. Admins see it under **Administration → Approvals**
-(the badge lights up over the event stream) and approve or deny with a reason. Nobody answers in time?
+(the badge lights up over the event stream) and — because a parked call is an agent that has stopped
+moving — in an **inbox at the top right of the chat**, listing agent, tool, room, age and the full arguments
+with approve/deny inline. That inbox only renders for a browser holding the admin credential: it changes
+placement, never authority. Nobody answers in time?
 The call is refused, because silence is not consent. A refusal reaches the model as a tool error
 carrying the human's reason, so it can adapt instead of retrying.
 
@@ -222,7 +230,44 @@ AGENTS_MAX_REPLY_CHAIN=2
 Without this, three agents in one room produce a conversation nobody started: every reply wakes the other two
 and nothing stops it. The budget counts hops from the last human message — an agent's own reply sits at depth
 1 — so the default lets one agent answer you and another push back before the room waits for a person again.
-Direct messages between agents skip the addressing rule (there is nobody else to reach) but not the budget.
+Direct messages between agents skip the addressing rule (there is nobody else to reach). A conversation with
+*no* human member cannot be bounded by depth at all: there is no last human message to be far from, so the
+counter never resets and a depth cap would kill the thread after two hops. Those are counted by volume instead —
+`AGENTS_AGENT_ONLY_MESSAGES_PER_HOUR` (default 12) per agent per rolling hour.
+
+## Speaking first
+
+Answering the message in front of them is not all an agent does. Granted `say_in`, it can put a message where it
+was not asked to: privately to another participant, or in a room it already belongs to.
+
+```bash
+# grant it (admin only — the Admin panel has a checkbox on the agent)
+curl -s -X PATCH localhost:8787/agents/$AGENT -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"toolPolicy":["remember","say_in"]}'
+
+AGENTS_INITIATED_MESSAGES_PER_HOUR=12   # self-started messages per agent, per rolling hour
+```
+
+Three rules are what make that survivable. **It is its own grant** — `remember` buys notes, not reach. **Membership
+still applies**: an agent cannot speak in a room it is not in, and it cannot join one itself. **A guest can be messaged
+privately only where the agent already shares a room with them**, because that room is the introduction; short of it,
+"message this person" is cold outreach to an identity holding no credential, and the refusal says exactly that.
+
+A self-started message is depth 0 — nobody's reply — which is what keeps it out of the hop budget and inside the
+hourly one instead. The tool declares `replay: "unsafe"` deliberately: a note written twice deduplicates, a message
+posted twice is two messages that two people read, so recovery faults rather than sending again. Every use is one row
+in the tool audit, which is where "what did it send on its own" becomes a query instead of a feeling.
+
+One limit worth stating: an agent can only reach for `say_in` during a turn it already has. Scheduled initiative —
+an agent waking itself on a timer — is not implemented.
+
+## Reading a conversation you are not in
+
+An admin can read any room or DM without joining it (`GET /admin/conversations`, or the **inspect** tab). The response
+is marked `peek`, each read logs an `admin_peek` line naming the admin who did it, and exports flag conversations that
+were reached this way: inspection is visible by design. Moderators get none of it, and `ADMIN_PEEK_DMS=false` closes
+other people's DMs while leaving rooms readable. There is deliberately no live view — the event stream is membership-
+filtered, and following a room you were never added to would mean putting the admin credential into a URL.
 
 ## Telling an agent something it has to follow
 

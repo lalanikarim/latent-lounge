@@ -169,7 +169,8 @@ Learning these saves you from reverse-engineering intent out of code:
     are bounded by volume per rolling hour instead (`AGENTS_AGENT_ONLY_MESSAGES_PER_HOUR`).
 11. **Initiative is granted, rate limited, and audited — never implied.** `say_in` lets an agent post where it was
     not asked to (a DM to another account-holder, or a room it already belongs to). It is its own extension and its
-    own policy name, guests cannot be messaged privately through it, self-started messages are depth 0 and counted
+    own policy name, a guest can only be messaged privately where the agent already shares a room with them (that
+    room is the introduction; without it the call is refused as cold outreach), self-started messages are depth 0 and counted
     per agent per hour, and the tool declares `replay: "unsafe"` because a message posted twice is not a thing that
     can be deduplicated later. Replying to a person goes through none of this. Reaching for a tool that was *never*
     granted is audited as well — from a generation hook that reads the transcript, since hooks only run for selected
@@ -178,18 +179,18 @@ Learning these saves you from reverse-engineering intent out of code:
 ## Running the checks
 
 ```bash
-npm test          # 229 tests, ~12s — and this one number covers BOTH suites
+npm test          # 361 tests, ~14s — and this one number covers BOTH suites
 npm run lint      # eslint, flat config, covers server and web
 npm run typecheck && npm run typecheck:web
 npm run build && npm run build:web
 ```
 
 There is no root vitest config, so `npm test` uses vitest's default glob and picks up `web/test/**` as
-well: 14 files = 11 server + 3 web. Split it when you want to know which side broke:
+well: 29 files = 19 server + 10 web. Split it when you want to know which side broke:
 
 ```bash
-npx vitest run --exclude 'web/**'   # 209 tests — server only
-npm run test:web                    # 20 tests — the workspace's own config
+npx vitest run --exclude 'web/**'   # 320 tests — server only
+npm run test:web                    # 41 tests — the workspace's own config
 ```
 
 CI runs `npm test`, so **the web suite is covered in CI** despite no explicit `test:web` step. Worth
@@ -275,7 +276,7 @@ one. Read the row that matches your task.
 | `agent/runtime.ts` | Claims opened at accept time; impossible turns settle as "no reply" | Queued-but-unstarted triggers vanished on crash. Settling impossible ones stops recovery retrying them every boot forever |
 | `agent/approvals.ts` | `normalizeToolArguments()` handles string **and** object argument shapes | String arguments were treated as empty, so every gated call looked like it was asking for nothing |
 | `agent/fetch.ts` | Address validation inside the transport's `lookup` | DNS rebinding: check the resolved answer, not the hostname you asked about. Link-local and cloud metadata stay closed even with the dev flag |
-| identifier strings in `agent/*.ts` are storage, not labels | entry kind `latentlounge.chat_turn`, extensions `latentlounge-memory` / `-fetch` / `-approvals`, signal `latentlounge.approval*`, placeholder `latentlounge-local`, and `ll_<hash>` provider ids (prefix + hash of `baseUrl\|apiKeyRef`) | They are rows in `data/agents/agents.sqlite`. Renaming one is a code change **plus** `scripts/migrate-legacy-names.mjs` in the same commit — and the failure mode is silence: an agent snapshot that names an extension which never registers just quietly loses that capability, no error anywhere. |
+| identifier strings in `agent/*.ts` are storage, not labels | entry kind `latentlounge.chat_turn`, extensions `latentlounge-memory` / `-fetch` / `-approvals` / `-speak` / `-audit`, signal `latentlounge.approval*`, placeholder `latentlounge-local`, and `ll_<hash>` provider ids (prefix + hash of `baseUrl\|apiKeyRef`) | They are rows in `data/agents/agents.sqlite`. Renaming one is a code change **plus** `scripts/migrate-legacy-names.mjs` in the same commit — and the failure mode is silence: an agent snapshot that names an extension which never registers just quietly loses that capability, no error anywhere. |
 | `agent/runtime.ts` | wake filter runs in `handle()`, before any claim is opened | Skipping an agent must look identical to never having been asked: no claim, no turn, no debt. Doing it in the participation prompt instead would still spend a model call and a ledger row per message — which is the runaway cost being prevented |
 | `http/app.ts` | operator authority requires `via === "admin-token"`, not just `isAdmin` | Signing is the intent signal, and it is the only thing that puts text outside `<untrusted>`. Posting as operator also authors as the admin participant, so the route joins them rather than special-casing membership |
 | `agent/runtime.ts` | `<operator_directive>` swaps the wrapper, never the escaping | Trusting an author does not let them close their own tag and open a second region. Body escaping still kills `<`; only one real region per turn, asserted |
@@ -304,15 +305,17 @@ machine. If you're setting up a clone, that comes first.
 5. [SPIKE-HA.md](SPIKE-HA.md) — measured ceilings and why Postgres/HA was declined; read before proposing
    either
 
-One honest caveat: SPEC §9 still lists attachments and the moderator role as open questions even though
-both shipped in 7.4. The spec is a design record, not a changelog — PLAN.md is what says what exists.
+The spec is a design record, not a changelog — PLAN.md is what says what exists. Where the two disagree about
+what is *deferred*, trust SPEC §10 only for things still listed there: attachments and the moderator role were
+cleared out of it once they shipped.
 
 ## Where a newcomer could start
 
-- Either fix or delete the stale `SCHEMA_VERSION` constant — a five-minute change that removes a trap.
-- Re-run the headless Chromium pass over the UI. It last ran against 7.4; SSE semantics changed twice since
-  (bounded queueing, per-publish membership). Unit tests cover both, but nobody has clicked through it.
-  Remember `domcontentloaded`, not `networkidle`.
+- Either fix or delete the stale `SCHEMA_VERSION` constant (`src/store/schema.ts` still says 2 while live
+  migrations are far past it) — a five-minute change that removes a trap.
+- Finish the headless Chromium pass over the UI. Recent surfaces have been clicked through individually — the
+  approval inbox, Admin → People rename, DM starters — but there has been no full pass since the SSE semantics
+  changed twice (bounded queueing, per-publish membership). Remember `domcontentloaded`, not `networkidle`.
 - Unmeasured territory worth measuring: concurrent subscribers past 200 (fan-out is only proven to there),
   and attachment-heavy rooms (no deletion, scanning, or thumbnails exist).
 - Gaps that are decisions rather than oversights, if you want them: per-guest token revocation, message
