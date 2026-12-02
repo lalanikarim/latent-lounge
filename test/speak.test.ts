@@ -311,6 +311,21 @@ describe("say_in through the runtime", () => {
     expect(prompt).toContain("the tools attached to this request");
   });
 
+  it("puts the inventory inside the injected turn, not only in the system prompt", async () => {
+    const talker = makeAgent("Talker", ["remember", "say_in"]);
+    const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const lobby = store.createRoom({ name: "lobby", createdBy: karim.id });
+    store.join(talker.id, lobby.id);
+
+    runtime = await makeRuntime();
+    mock.enqueue({ content: "hi" });
+    await runtime.runTurn(talker.id, store.postMessage({ conversationId: lobby.id, authorId: karim.id, body: "can you reach Milo?" }));
+
+    const messages = (mock.requests.at(-1)?.body as { messages?: { role?: string; content?: string }[] }).messages ?? [];
+    const injected = String(messages.filter((message) => message.role === "user").at(-1)?.content ?? "");
+    expect(injected).toContain("<your_tools>attached to this request: remember, say_in.");
+  });
+
   it("names say_in in the prompt when the policy grants it", async () => {
     const talker = makeAgent("Talker", ["say_in"]);
     const karim = store.createParticipant({ kind: "guest", displayName: "Karim" });

@@ -291,9 +291,15 @@ does not have is being lied to, and one that has a tool and reads nothing about 
 evidence, that it cannot message anybody. The rules add the epistemic half: what you can do is the tools attached to
 this request, not ones you remember having or were promised elsewhere.
 
-That matters because an agent's own history outvotes a schema. Ten turns of "I have no DM channel" is what a model
-introspects when asked whether it can send one — which is why granting a tool and then asking about it produces a
-confident denial. History cannot be corrected (the log is append-only) and memory must not be written from outside:
+That matters because an agent's own history outvotes a schema, and this was measured rather than assumed. One agent's
+live request — 78 messages, ~34.6k prompt tokens, `tools: ["remember", "say_in"]` present — answered *"say_in is
+still not attached to me; only my memory note tool is available."* Strip the history and keep the same system prompt
+and tools: it calls `say_in` correctly. Put the history back and order it by name to emit exactly one `say_in` call:
+still refuses. Restate the inventory **inside the injected turn**: calls it correctly. Distance beats instruction.
+
+So the inventory is rendered per turn, next to the message (`<your_tools>attached to this request: …</your_tools>`),
+in addition to the system prompt — and revoked tools are included as absence, so nothing is assumed to still be there.
+History cannot be corrected (the log is append-only) and memory must not be written from outside:
 `<your_memory>` is the agent's recollection, and if an operator can plant facts there then "the agent believed X"
 stops being auditable, since learned and planted become indistinguishable. Operators already have a truthful channel
 with attribution — directives.
