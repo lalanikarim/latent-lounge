@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useReducer, useState, type JSX } from "react";
 import { AdminPanel } from "./components/AdminPanel.tsx";
+import { ApprovalInbox } from "./components/ApprovalInbox.tsx";
 import { ConversationView } from "./components/ConversationView.tsx";
 import { LoginScreen } from "./components/LoginScreen.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { useChatStream } from "./hooks/useChatStream.ts";
 import type { Message } from "./api/types.ts";
-import type { StreamConversationEvent } from "./api/notices.ts";
+import type { StreamConversationEvent, StreamNotice } from "./api/notices.ts";
 import { chatReducer, initialChatState, visibleMessages, type PendingMessage } from "./state/chat.ts";
 import { useSession } from "./state/session.tsx";
 
@@ -20,7 +21,11 @@ export function App(): JSX.Element {
   const [refreshToken, setRefreshToken] = useState(0);
   /** Bumped by server notices so the admin's approval queue reloads itself. */
   const [approvalsTick, setApprovalsTick] = useState(0);
-  const noticeWasSeen = useCallback(() => setApprovalsTick((tick) => tick + 1), []);
+  // Only approval traffic moves the inbox. Bumping on every notice would refetch the queue each time somebody
+  // posted a message, which is noise at best and a self-inflicted flood in a busy room.
+  const noticeWasSeen = useCallback((notice: StreamNotice) => {
+    if (notice.type === "approval_requested" || notice.type === "approval_decided") setApprovalsTick((tick) => tick + 1);
+  }, []);
   /** Transient message about a moderation action, shown as a toast. */
   const [flash, setFlash] = useState<string | null>(null);
   const say = useCallback((message: string) => {
@@ -245,7 +250,10 @@ export function App(): JSX.Element {
       {view === "admin" ? (
         <AdminPanel approvalsTick={approvalsTick} onModeratorChanged={() => setRefreshToken((token) => token + 1)} />
       ) : (
-        <ConversationView
+        <>
+          {/* The operator's inbox lives where they are already looking, not one tab away. */}
+          <ApprovalInbox tick={approvalsTick} onOpenQueue={() => setView("admin")} />
+          <ConversationView
           api={api}
           conversation={selected}
           messages={messages}
@@ -259,7 +267,8 @@ export function App(): JSX.Element {
           onRename={(name) => void renameRoom(name)}
           onMute={(participantId) => void muteInRoom(participantId)}
           onUnmute={(participantId) => void unmuteInRoom(participantId)}
-        />
+          />
+        </>
       )}
     </div>
   );

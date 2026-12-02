@@ -408,6 +408,13 @@ tools park instead of running, and admins see them under Administration → Appr
 the event stream show new requests). Start with the risky tools only — every gated call pauses that
 agent until somebody answers.
 
+Pending calls also surface **in the chat view**, as a panel in the top-right corner listing agent, tool,
+room, age and the full arguments, with approve/deny inline. It appears only for a browser holding the admin
+credential — same two endpoints, same bearer, same audit row; what changed is placement, not authority. It
+refreshes on `approval_requested`/`approval_decided` notices and every 45 s in case the stream was down while
+something parked, collapses to a count you can dismiss, and disappears entirely when the queue is empty.
+A parked call is an agent that has stopped moving, so if one looks stuck this is where to look first.
+
 ```bash
 APPROVAL_REQUIRED_TOOLS="fetch_url,send_email" APPROVAL_TIMEOUT_MINUTES=30 ./run.sh
 ```
