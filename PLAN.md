@@ -2,6 +2,12 @@
 
 _Status: draft · 2026-11-29 · See [SPEC.md](SPEC.md) for the target spec · No effort estimates (AI-built project)_
 
+_Identifiers below are as-built when each phase landed._ The project was later renamed ModelChat → Latent Lounge and
+the durable identifiers went with it: `modelchat-*` extensions are now `latentlounge-*`, the injected-turn kind is
+`latentlounge.chat_turn`, provider ids are `ll_<hash>`, agent credentials are `ll_agent_…`, and the local-endpoint
+placeholder is `latentlounge-local`. Those strings are storage, not branding — bringing an older database forward is
+[RUNBOOK.md](RUNBOOK.md) → _Data and backups_. The phase records themselves are left as written.
+
 ## Status
 
 | Phase | State |

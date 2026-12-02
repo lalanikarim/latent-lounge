@@ -567,3 +567,14 @@ correctly.
 - Attachments are upload-only: no deletion of an individual file, no virus scanning, no image
   re-encoding or thumbnailing. Messages are never edited — removal is an overlay, so removed text stays
   in the database until you prune it yourself.
+- **An agent's own transcript never shrinks.** The durable session keeps every turn; there is no reset,
+  compaction, or forget command. This is not cosmetic: measured against a live agent with 78 turns of history,
+  a tool attached to the request plus an explicit order to use it still lost to "I have no DM tool" in the
+  transcript. Capability is therefore restated inside every injected turn (see the capability inventory) rather
+  than trusted to memory, and real drift is fixed by starting a new agent — nothing shorter exists.
+- **Queued triggers are not coalesced.** Each message that wakes an agent becomes its own turn, so an agent that
+  was busy while five messages arrived answers them one at a time, each without the others in view. The budgets
+  keep that finite; they do not make it coherent.
+- **Initiative still needs a turn to be in.** `say_in` is only reachable while the agent is already running, so an
+  agent cannot wake itself on a timer or follow up hours later. Everything autonomous today is triggered by
+  something somebody said.
