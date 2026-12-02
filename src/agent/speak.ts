@@ -56,6 +56,8 @@ export function decideSpeak(input: {
   participants: readonly Participant[];
   rooms: readonly Conversation[];
   isMember(conversationId: string): boolean;
+  /** Whether this agent and that person already meet in a room — see `ChatStore.sharesRoomWith`. */
+  sharesRoomWith(participantId: string): boolean;
 }): SpeakDecision {
   const body = input.body.trim();
   if (body === "") return { ok: false, reason: "there is nothing to say — the body was blank" };
@@ -109,13 +111,14 @@ export function decideSpeak(input: {
 
   const person = matches[0]!;
   if (person.id === input.agentId) return { ok: false, reason: "you cannot message yourself — say it in a room instead" };
-  // Guests have no account on this server, so an agent opening a private channel with one is the cold-message
-  // case the DM rule was written for. Rooms stay available: that is where a guest and an agent already meet.
-  if (person.trust === "low") {
+  // A guest holds no credential and chose their own name, so reaching one privately is only allowed where the
+  // two of you have already been introduced: a room you share. That is what makes it a follow-up rather than an
+  // agent walking up to a stranger. Without a shared room, rooms remain the place you both already are.
+  if (person.trust === "low" && !input.sharesRoomWith(person.id)) {
     return {
       ok: false,
       reason:
-        `${person.displayName} has a guest identity here, and agents do not open private messages with guests. ` +
+        `${person.displayName} has a guest identity here and you do not share a room, so you may not open a private message with them. ` +
         "Say it in a room you both belong to, or ask an admin to give that person a real account",
     };
   }
@@ -148,7 +151,7 @@ export function createSpeakExtension(deps: SpeakDeps) {
   const speakTool = defineTool({
     name: SPEAK_TOOL,
     description:
-      "Say something somewhere you were not asked to say it: message one other participant privately (`to`), or speak up in a room you belong to (`room`). Use it for what you committed to — telling a colleague something they need, passing on what you just learned, following up where the original conversation happened. It is not how you answer the message in front of you: your reply already does that, and this posts as a real message that cannot be unsent. Guests cannot be messaged privately; rooms work for everyone. Re-read what you wrote before sending it.",
+      "Say something somewhere you were not asked to say it: message one other participant privately (`to`), or speak up in a room you belong to (`room`). Use it for what you committed to — telling a colleague something they need, passing on what you just learned, following up where the original conversation happened. It is not how you answer the message in front of you: your reply already does that, and this posts as a real message that cannot be unsent. A guest can be messaged privately only if you already share a room with them; rooms work for everyone. Re-read what you wrote before sending it.",
     parameters: SpeakParams,
     replay: "unsafe",
     execute(args, api) {
@@ -166,6 +169,7 @@ export function createSpeakExtension(deps: SpeakDeps) {
         participants: deps.store.listParticipants(),
         rooms: deps.store.listRooms(),
         isMember: (target) => deps.store.isMember(agentId, target),
+        sharesRoomWith: (target) => deps.store.sharesRoomWith(agentId, target),
       });
       if (!decision.ok) return refused(decision.reason);
 

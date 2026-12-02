@@ -657,14 +657,17 @@ export function createApp(deps: AppDeps): Hono {
     if (body.participantId === who.participantId) throw new HttpError(422, "cannot DM yourself");
     const other = store.getParticipant(body.participantId);
     if (!other) throw new HttpError(404, "no such participant");
-    // Guests are low trust: they may open DMs with agents and staff, never with other guests. Agents
-    // hold the same boundary in the other direction — an autonomous participant should not be able to
-    // cold-message a guest it has never been introduced to.
+    // Guests are low trust: they may open DMs with agents and staff, never with other guests. Agents hold the
+    // same boundary in the other direction, but narrowed to what it was actually protecting — cold outreach.
+    // Sharing a room IS the introduction, so an agent may follow a conversation into private mail from there;
+    // it still cannot reach across the server to a guest nobody brought it next to.
     const me = store.getParticipant(who.participantId);
     if (me?.trust === "low" && other.trust === "low") {
       throw new HttpError(403, "guests cannot DM other guests");
     }
-    if (who.isAgent && other.trust === "low") throw new HttpError(403, "agents cannot DM guests");
+    if (who.isAgent && other.trust === "low" && !store.sharesRoomWith(who.participantId, other.id)) {
+      throw new HttpError(403, "agents may only DM a guest they already share a room with");
+    }
     return c.json({ conversation: store.getOrCreateDm(who.participantId, other.id) }, 201);
   });
 

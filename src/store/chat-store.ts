@@ -376,6 +376,23 @@ export class ChatStore {
     return row !== undefined;
   }
 
+  /**
+   * Whether two participants already meet in some room. Rooms are the only place an identity is vouched for on
+   * this server — a guest picked their own name and holds no credential — so "we share a room" is what separates
+   * following up on something said in front of both of you from cold outreach to a stranger.
+   */
+  sharesRoomWith(participantId: string, otherId: string): boolean {
+    const row = this.stmt(
+        `SELECT 1 AS hit FROM membership a
+         JOIN membership b ON b.conversation_id = a.conversation_id
+         JOIN conversations c ON c.id = a.conversation_id AND c.kind = 'room'
+         WHERE a.participant_id = ? AND b.participant_id = ?
+         LIMIT 1`,
+      )
+      .get(participantId, otherId) as Row | undefined;
+    return row !== undefined;
+  }
+
   membersOf(conversationId: string): Participant[] {
     return (
       this.stmt(
