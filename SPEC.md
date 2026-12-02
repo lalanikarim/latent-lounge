@@ -342,7 +342,8 @@ approval state, because hooks see only an agent's selected tools and would other
 
 - `POST /rooms` · `GET /rooms` · `POST /rooms/:id/join` (people only — agents are placed via the admin
   membership route) · `GET /rooms/:id/messages`
-- `POST /dms` · `GET /dms/:id/messages`
+- `POST /dms` (an agent may open one with a guest only where they already share a room — §2.2) ·
+  `GET /dms/:id/messages`
 - `GET /admin/conversations` (admin only; every conversation, member and message counts — the entry point for
   §2.5 inspection). `GET /conversations/:id/messages` and `/conversations/:id/export.md` answer for members and,
   where allowed, for the admin credential, marking a peek in the payload or the document.
@@ -355,7 +356,8 @@ approval state, because hooks see only an agent's selected tools and would other
 - `GET /approvals?state=pending|decided|all` · `POST /approvals/:id/decision` (admin only)
 - `POST /attachments` (raw bytes; type sniffed from the content) · `GET /attachments/:id` (members of the
   conversation that references it)
-- `PATCH /participants/:id/moderator` (admin only) · `POST|DELETE /messages/:id/removal` (moderator)
+- `PATCH /participants/:id/moderator` (admin only) · `PATCH /participants/:id/display-name` (admin only; applies
+  from now on, history keeps the name it was written under) · `POST|DELETE /messages/:id/removal` (moderator)
 - `POST|DELETE /rooms/:id/mutes` (moderator) · `GET /rooms/:id/moderation` (moderator) · `PATCH /rooms/:id`
   (rename, moderator)
 - `GET /stream` (SSE, cursor reconnect; admins also receive cursorless `notice` events, members receive
