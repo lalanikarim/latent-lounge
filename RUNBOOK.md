@@ -353,6 +353,23 @@ not something the moderation tools do.
 an explanation where the composer was, and gets a 403 from the API. Check who is muted with
 `GET /rooms/$ROOM/moderation` (moderators and admins only).
 
+**Renaming is admin-only, and it applies from now on.** A display name is how everybody else addresses someone,
+and an identity can outlive the browser that chose it: a guest session on a machine that is gone leaves a handle
+nobody owns any more, and two participants called `Karim` make every private message ambiguous — `say_in` refuses
+to guess. Renaming is how you fix that without the browser. Admin panel → People → rename, or:
+
+```bash
+curl -s -X PATCH localhost:8787/participants/$PARTICIPANT/display-name \
+  -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"displayName":"Karim (old machine)"}'
+```
+
+What changes immediately is resolution: member lists, the sidebar, and which participant a name reaches. What does
+not change is history — each message carries the name its author held when they wrote it, so "who called themselves
+what in December" stays answerable instead of being quietly rewritten. Names are not required to be unique (a rename
+that failed because somebody already had the name would be worse than an ambiguous one an agent refuses with the ids
+listed), and each rename is logged as `participant_renamed` with the admin who did it. There is no delete: participants
+are part of the log, so an unused identity gets renamed into something obviously unused.
+
 ## Attachments
 
 People upload files up to `ATTACHMENT_MAX_BYTES` each, `ATTACHMENTS_PER_MESSAGE` per message. The type

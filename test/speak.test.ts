@@ -299,6 +299,32 @@ describe("say_in through the runtime", () => {
     expect(prompt).toContain("do not share a room");
   });
 
+  // The actual incident, end to end: two guests named Karim and one browser that is gone. While both answer to
+  // the name, the call is refused rather than guessed; renaming one makes "Karim" mean something again.
+  it("refuses an ambiguous name, and reaches the right person once an admin disambiguates it", async () => {
+    const vera = makeAgent("Vera", ["say_in"]);
+    const kept = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const orphan = store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const lobby = store.createRoom({ name: "lobby" });
+    for (const person of [vera, kept, orphan]) store.join(person.id, lobby.id);
+
+    runtime = await makeRuntime();
+
+    mock.enqueue({ toolCalls: [{ id: "call-1", name: "say_in", arguments: { to: "Karim", body: "which one of you?" } }] });
+    mock.enqueue({ content: "left it alone" });
+    await runtime.runTurn(vera.id, store.postMessage({ conversationId: lobby.id, authorId: kept.id, body: "ping" }));
+    expect(store.listAllConversationsWithStats().filter((entry) => entry.conversation.kind === "dm")).toHaveLength(0);
+
+    store.renameParticipant(orphan.id, "Karim (old machine)");
+
+    mock.enqueue({ toolCalls: [{ id: "call-2", name: "say_in", arguments: { to: "Karim", body: "here you go" } }] });
+    mock.enqueue({ content: "sent it" });
+    await runtime.runTurn(vera.id, store.postMessage({ conversationId: lobby.id, authorId: kept.id, body: "ping again" }));
+
+    const dm = store.listAllConversationsWithStats().find((entry) => entry.conversation.kind === "dm")!;
+    expect(store.membersOf(dm.conversation.id).map((member) => member.displayName).sort()).toEqual(["Karim", "Vera"]);
+  });
+
   it("refuses past the hourly ceiling without posting, and tells the model why", async () => {
     const vera = makeAgent("Vera", ["say_in"]);
     makeAgent("Milo", []); // a target must exist to be refused against

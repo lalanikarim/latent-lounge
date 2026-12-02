@@ -119,6 +119,29 @@ function PeopleTab({ onChanged }: { onChanged: () => void }): JSX.Element {
     void load();
   }, [load]);
 
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+
+  const rename = async (person: Participant): Promise<void> => {
+    const next = draft.trim();
+    if (next === "" || next === person.displayName) {
+      setEditing(null);
+      return;
+    }
+    setBusy(person.id);
+    try {
+      const updated = await api.renameParticipant(person.id, next);
+      // Only the name changes; the row keeps its role so the table does not flicker mid-edit.
+      setPeople((current) => current.map((entry) => (entry.id === updated.id ? { ...entry, displayName: updated.displayName } : entry)));
+      onChanged();
+      setEditing(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "the rename did not land");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const toggle = async (person: Participant): Promise<void> => {
     setBusy(person.id);
     try {
@@ -136,7 +159,9 @@ function PeopleTab({ onChanged }: { onChanged: () => void }): JSX.Element {
     <div className="min-h-0 flex-1 overflow-y-auto p-5">
       <p className="mb-3 text-xs text-muted">
         Moderators can remove messages (a tombstone replaces the text), mute people inside a room, and rename rooms. They are not admins: no agent
-        management, no memory, no credentials.
+        management, no memory, no credentials. Renaming is admin-only and applies from now on — old messages keep
+        the name their author had when they wrote them, which is why an orphaned guest handle can be reassigned
+        without rewriting what it already said.
       </p>
       {error !== null ? <p className="mb-3 text-xs text-danger">{error}</p> : null}
       <table className="w-full text-left text-sm">
@@ -151,7 +176,44 @@ function PeopleTab({ onChanged }: { onChanged: () => void }): JSX.Element {
         <tbody>
           {people.map((person) => (
             <tr key={person.id} className="border-t border-line/60">
-              <td className="py-1.5">{person.displayName}</td>
+              <td className="py-1.5">
+                {editing === person.id ? (
+                  <span className="flex items-center gap-1">
+                    <input
+                      aria-label={`New name for ${person.displayName}`}
+                      value={draft}
+                      autoFocus
+                      onChange={(event) => setDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") void rename(person);
+                        if (event.key === "Escape") setEditing(null);
+                      }}
+                      className="w-32 rounded border border-line bg-canvas px-1.5 py-0.5 text-xs outline-none focus:border-accent"
+                    />
+                    <button type="button" disabled={busy === person.id} onClick={() => void rename(person)} className="text-[11px] text-accent disabled:opacity-40">
+                      save
+                    </button>
+                    <button type="button" onClick={() => setEditing(null)} className="text-[11px] text-muted hover:text-ink">
+                      cancel
+                    </button>
+                  </span>
+                ) : (
+                  <span className="flex items-center gap-2">
+                    {person.displayName}
+                    <button
+                      type="button"
+                      disabled={busy === person.id}
+                      onClick={() => {
+                        setEditing(person.id);
+                        setDraft(person.displayName);
+                      }}
+                      className="text-[11px] text-muted hover:text-accent disabled:opacity-40"
+                    >
+                      rename
+                    </button>
+                  </span>
+                )}
+              </td>
               <td className="py-1.5 text-xs text-muted">{person.kind}</td>
               <td className="py-1.5 text-xs">
                 {person.isAdmin === true ? (

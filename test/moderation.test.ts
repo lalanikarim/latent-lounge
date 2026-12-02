@@ -140,6 +140,51 @@ describe("moderator role", () => {
   });
 });
 
+describe("renaming a participant", () => {
+  const adminPatch = (id: string, displayName: string) =>
+    app.request(`/participants/${id}/display-name`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ADMIN_TOKEN}` },
+      body: JSON.stringify({ displayName }),
+    });
+
+  // The reason this endpoint exists: an identity can outlive the browser that chose its name, and two people
+  // called "Karim" make every private message ambiguous.
+  it("is admin-only, applies from now on, and leaves history alone", async () => {
+    const ghost = await signIn("Karim");
+    const { room } = (await (await ghost.post("/rooms", { name: "lobby" })).json()) as { room: { id: string } };
+    await ghost.post(`/messages`, { conversationId: room.id, body: "written under the old name" });
+
+    expect((await adminPatch(ghost.id, "Karim (old machine)")).status).toBe(200);
+
+    const listed = (await (await app.request("/participants", { headers: { authorization: `Bearer ${ADMIN_TOKEN}` } })).json()) as {
+      participants: { id: string; displayName: string }[];
+    };
+    expect(listed.participants.find((p) => p.id === ghost.id)?.displayName).toBe("Karim (old machine)");
+
+    // What was said is history, not a typo to fix: the transcript row keeps the name its author wrote it under.
+    const seen = (await (await ghost.get(`/conversations/${room.id}/messages`)).json()) as { messages: { body: string; authorName: string }[] };
+    expect(seen.messages.map((m) => [m.authorName, m.body])).toEqual([["Karim", "written under the old name"]]);
+  });
+
+  it("refuses the person being renamed and everybody else", async () => {
+    const target = await signIn("Target");
+    const selfTry = await target.patch(`/participants/${target.id}/display-name`, { displayName: "Somebody Else" });
+    expect(selfTry.status).toBe(403);
+
+    const stranger = await signIn("Stranger");
+    expect((await stranger.patch(`/participants/${target.id}/display-name`, { displayName: "Hijacked" })).status).toBe(403);
+    expect(store.getParticipant(target.id)?.displayName).toBe("Target");
+  });
+
+  it("holds a renamed handle to the same rules a fresh one is chosen under", async () => {
+    const target = await signIn("Target");
+    expect((await adminPatch(target.id, "   ")).status).toBe(422);
+    expect((await adminPatch(target.id, "x".repeat(41))).status).toBe(422);
+    expect((await adminPatch("p_missing", "Whatever")).status).toBe(404);
+  });
+});
+
 describe("message removal", () => {
   it("replaces the body with a tombstone for readers while keeping authorship and history", async () => {
     const { room, alice, messageId } = await scenario();
