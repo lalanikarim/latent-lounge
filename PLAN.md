@@ -302,3 +302,17 @@ Broken out with design sketches, exit criteria and ordering rationale in
 - Admin-only: agent management, memory visibility, guest/admin policy changes.
 - Server-side trust checks everywhere; never trust client-reported roles.
 - Small PRs per phase; e2e gate before merging; MVP ships at end of Phase 6.
+
+## Phase 8 candidates (not started)
+
+- **Backlog coalescing.** A turn should answer everything queued since the agent last spoke. Today each pending
+  trigger runs as its own turn, so an agent replies to message four after having read message five's context in a
+  later turn, which reads as incoherence. Highest-value fix for multi-message bursts.
+- **Durable transcript reset.** A long-lived agent's own history outvotes the tool schema *and* a direct order to
+  use a tool (measured: an agent with `say_in` attached insisted it had no DM tool, and still refused when told to
+  emit exactly one call). Restating the capability inside each injected turn works; compacting the transcript is
+  what stops the belief from re-forming.
+- **Responsive web client.** No breakpoint exists; see RUNBOOK "Known limits" for measured widths. Needs the
+  sidebar to collapse below ~900px.
+- **Brand mark.** Favicon only, multi-size `.ico`, no SVG/PNG served. Direction: two figures in armchairs with a
+  lamp between them; must not use amber (reserved for operator authority and paused agents).

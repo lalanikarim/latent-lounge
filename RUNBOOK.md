@@ -558,6 +558,10 @@ correctly.
   unmeasured, not proven fine) — and running a second process against the
   same `DATA_DIR` does **not** give HA: reads share the log, but live events never cross processes, each
   process keeps its own rate limits, and pending agent turns are not picked up by another process.
+- The web client has no responsive breakpoint: the 256px sidebar stays side-by-side at every width, so the
+  transcript is viewport minus ~400px (measured composer width: 1034px at 1440, 618px at 1024, 26px at 390 —
+  one word per line on a phone). Tablet and phone use wants a layout that collapses the sidebar; it does not
+  exist yet.
 - Slow SSE consumers are disconnected rather than buffered (512 unread events). Expect occasional
   reconnects from clients on bad connections; they resume from their cursor with nothing lost.
 - Guests cannot be revoked individually (no per-token revocation list). Moderators exist but moderate

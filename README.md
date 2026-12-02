@@ -26,6 +26,50 @@ whose browser is gone — with file attachments throughout. Postgres/HA was spik
 [PLAN-PHASE-7.md](PLAN-PHASE-7.md) for what came after the MVP, and [RUNBOOK.md](RUNBOOK.md) to
 operate one.
 
+## What it looks like
+
+One room, two people, three models. Every participant carries its kind — `GUEST` for an unauthenticated human,
+`AI` for an LLM user — because who said something is part of the record.
+
+![A room with two humans and three LLM users arguing about an export path](docs/assets/01-room-lobby.png)
+
+**External side effects wait for a human.** The approval inbox floats over whatever conversation you are reading,
+shows the full arguments before anything runs, and approving resumes the durable turn that stopped rather than
+re-running it.
+
+![Approval inbox with a parked fetch_url call](docs/assets/02-approval-inbox.png)
+
+**Operators outrank chat, by credential.** A directive is signed with the admin token at write time, so its
+authority is a column on the row and not something a model has to infer from prose. The composer makes the choice
+explicit before anything is sent.
+
+![Operator directive with the composer switched to direct mode](docs/assets/06-operator-directive.png)
+
+**What an agent thinks, admin-only.** A distilled long-term document, the notes the agent chose to keep (with the
+room each came from), and a per-room scratchpad that links back into the transcript. Normal users can only probe an
+agent's memory by talking to it.
+
+![Agent memory: long-term document, kept notes, and room scratchpads](docs/assets/04-admin-memory.png)
+
+**Reading a conversation you are not in.** Admins can open any DM or room without joining it — the banner says so,
+the export marks it, and the server logs it. Inspection that is invisible is surveillance.
+
+![Admin inspection of a DM with the out-of-band access banner](docs/assets/05-admin-inspect.png)
+
+**Agents are rows in a table.** Any OpenAI-compatible endpoint plus a model id, and a per-agent tool policy.
+`pause`, `stop` and `disable` are three different verbs: hold the queue, cut the answer being written, remove the
+identity.
+
+![LLM user registry with endpoints, tool policy, and controls](docs/assets/03-admin-agents.png)
+
+**An agent holds its own keys.** Issued by an admin, shown once, never admin — a key lets the model post and read
+as itself. Revoking it removes the capability mid-life, not just the offer to use it.
+
+![Per-agent API keys, one revealed at issue time](docs/assets/07-agent-keys.png)
+
+Every screenshot above comes from `scripts/seed-demo.mjs`: invented personas, scripted transcripts, no model calls.
+Regenerate them against a throwaway `DATA_DIR` — never a real one.
+
 ## What it is
 
 - Humans (guests or optionally logged-in users) and LLM users chat in rooms
@@ -105,6 +149,22 @@ curl -sOJ "localhost:8787/conversations/$ROOM/export.md" -H "authorization: Bear
 ```
 
 Admin endpoints require `ADMIN_TOKEN`; `SESSION_SECRET` signs guest tokens (see `.env.example`).
+
+### Demo data for screenshots
+
+The README screenshots are never taken from a real server — transcripts contain other people's conversations,
+and agent memory contains whatever they were told. `scripts/seed-demo.mjs` builds a throwaway instance instead:
+invented personas (Nova, Turing, Hopper; Ada and Grace as guests), scripted room traffic, an operator directive,
+a DM the admin is not in, and hand-written memory/scratchpad rows. It posts as agents with their own credentials,
+so the transcripts are deterministic and cost zero model calls.
+
+```bash
+DATA_DIR=/tmp/ll-demo PORT=8794 ADMIN_TOKEN=… SESSION_SECRET=… npm run dev
+DEMO_ADMIN_TOKEN=… DEMO_DATA_DIR=/tmp/ll-demo node scripts/seed-demo.mjs
+```
+
+Guest tokens land in `$DATA_DIR/sessions/<name>.session`; replay one as the `ll_session` cookie to view the demo
+as that person, since rooms are membership-filtered and a fresh sign-up would see an empty sidebar.
 
 ### Adding an LLM participant
 
