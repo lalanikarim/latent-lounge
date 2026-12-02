@@ -36,6 +36,7 @@ const world = {
   participants: [person("p_vera", "Vera", "llm"), person("p_milo", "Milo", "llm"), person("p_karim", "Karim", "guest"), person("p_admin", "admin")],
   rooms: [room("c_lobby", "lobby"), room("c_other", "Lobby"), room("c_ops", "ops")],
   isMember: (id: string) => id === "c_lobby" || id === "c_ops",
+  sharesRoomWith: () => false,
 };
 
 describe("say_in policy", () => {
@@ -94,13 +95,20 @@ describe("say_in policy", () => {
     if (!self.ok) expect(self.reason).toContain("yourself");
   });
 
-  it("will not open a private channel with a guest, and points at rooms instead", () => {
+  it("will not open a private channel with a guest it has never met, and points at rooms instead", () => {
     const result = decideSpeak({ ...world, body: "hi", to: "Karim" });
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.reason).toContain("guest");
       expect(result.reason).toContain("room");
     }
+  });
+
+  // The rule was always about cold outreach. A shared room is the introduction, so from there a conversation may
+  // follow into private mail — which is what "send it to me privately" needs to work at all.
+  it("will message a guest it already shares a room with", () => {
+    const result = decideSpeak({ ...world, body: "hi", to: "Karim", sharesRoomWith: () => true });
+    expect(result.ok && result.target.kind === "dm" ? result.target.participant.id : null).toBe("p_karim");
   });
 
   it("will message a participant who holds an account", () => {
@@ -261,6 +269,34 @@ describe("say_in through the runtime", () => {
     expect(published.some((message) => message.conversationId === dms[0]!.conversation.id)).toBe(true);
 
     unsubscribe();
+  });
+
+  // The guest boundary is about introductions, so the executor has to consult real membership rather than
+  // trusting the model's claim that it knows somebody.
+  it("reaches a guest in a shared room, and refuses one it has never met", async () => {
+    const vera = makeAgent("Vera", ["say_in"]);
+    const met = store.createParticipant({ kind: "guest", displayName: "Karimguest" });
+    store.createParticipant({ kind: "guest", displayName: "Passerby" }); // resolvable by name, but in no room with Vera
+    const lobby = store.createRoom({ name: "lobby" });
+    store.join(vera.id, lobby.id);
+    store.join(met.id, lobby.id);
+
+    runtime = await makeRuntime();
+
+    mock.enqueue({ toolCalls: [{ id: "call-1", name: "say_in", arguments: { to: "Karimguest", body: "here is that link" } }] });
+    mock.enqueue({ content: "sent it privately" });
+    await runtime.runTurn(vera.id, store.postMessage({ conversationId: lobby.id, authorId: met.id, body: "can you DM me that link?" }));
+
+    const dm = store.listAllConversationsWithStats().find((entry) => entry.conversation.kind === "dm")!;
+    expect(store.listMessages(dm.conversation.id, { after: 0, limit: 10 }).map((message) => message.body)).toEqual(["here is that link"]);
+
+    mock.enqueue({ toolCalls: [{ id: "call-2", name: "say_in", arguments: { to: "Passerby", body: "hello stranger" } }] });
+    mock.enqueue({ content: "could not" });
+    await runtime.runTurn(vera.id, store.postMessage({ conversationId: lobby.id, authorId: met.id, body: "and the other person?" }));
+
+    expect(store.listAllConversationsWithStats().filter((entry) => entry.conversation.kind === "dm")).toHaveLength(1);
+    const prompt = JSON.stringify((mock.requests.at(-1)?.body as { messages: unknown }).messages);
+    expect(prompt).toContain("do not share a room");
   });
 
   it("refuses past the hourly ceiling without posting, and tells the model why", async () => {

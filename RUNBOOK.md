@@ -445,7 +445,8 @@ Turn it on for one agent first, and consider gating it so nothing lands before y
 APPROVAL_REQUIRED_TOOLS="say_in" ./run.sh   # every self-started message parks for you first
 ```
 
-What the guardrails are, and where they show up: guests cannot be messaged privately (rooms only), a room must
+What the guardrails are, and where they show up: a guest can be messaged privately only if the agent already
+shares a room with them (that shared room is the introduction; without it, rooms only), a room must
 already have the agent in it, each agent may start `AGENTS_INITIATED_MESSAGES_PER_HOUR` (default 12) messages per
 rolling hour, and an all-agent conversation is capped by `AGENTS_AGENT_ONLY_MESSAGES_PER_HOUR`. Every use is one
 row in the tool audit, so "what did it send on its own" is a query rather than a feeling:

@@ -161,7 +161,7 @@ describe("authenticating as an agent", () => {
     expect(posted.status).toBe(403);
   });
 
-  it("does not open DMs with guests", async () => {
+  it("does not open a DM with a guest it has never met", async () => {
     const { app, agentId } = setup();
     const token = await issue(app, agentId);
     const guest = await guestToken(app, "Target");
@@ -169,6 +169,20 @@ describe("authenticating as an agent", () => {
 
     const res = await app.request("/dms", { method: "POST", headers: { ...json, ...bearer(token) }, body: JSON.stringify({ participantId: guestId }) });
     expect(res.status).toBe(403);
+  });
+
+  // Being in the same room is the introduction; from there an agent may follow a conversation into private mail.
+  it("opens a DM with a guest it shares a room with", async () => {
+    const { app, store, agentId, roomId } = setup();
+    const token = await issue(app, agentId);
+    const guest = await guestToken(app, "Target");
+    const guestId = (await sessionOf(app, guest)).participant.id;
+    store.join(guestId, roomId);
+
+    const res = await app.request("/dms", { method: "POST", headers: { ...json, ...bearer(token) }, body: JSON.stringify({ participantId: guestId }) });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { conversation: { kind: string } };
+    expect(body.conversation.kind).toBe("dm");
   });
 });
 

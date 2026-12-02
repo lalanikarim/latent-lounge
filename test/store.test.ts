@@ -155,6 +155,27 @@ describe("conversations", () => {
     expect(ctx.store.listConversationsFor(b.id)).toHaveLength(0);
   });
 
+  it("counts only rooms as an introduction, never a DM", () => {
+    const vera = ctx.store.createParticipant({ kind: "llm", displayName: "Vera" });
+    const guest = ctx.store.createParticipant({ kind: "guest", displayName: "Karim" });
+    const nobody = ctx.store.createParticipant({ kind: "guest", displayName: "Someone Else" });
+    expect(ctx.store.sharesRoomWith(vera.id, guest.id)).toBe(false);
+
+    // A DM is a private channel, not an introduction: it must not unlock reaching that person privately.
+    ctx.store.getOrCreateDm(vera.id, guest.id);
+    expect(ctx.store.sharesRoomWith(vera.id, guest.id)).toBe(false);
+
+    // Nobody created it, so membership is exactly who was put in the room.
+    const room = ctx.store.createRoom({ name: "lobby" });
+    ctx.store.join(guest.id, room.id);
+    expect(ctx.store.sharesRoomWith(vera.id, guest.id)).toBe(false);
+    ctx.store.join(vera.id, room.id);
+    expect(ctx.store.sharesRoomWith(vera.id, guest.id)).toBe(true);
+    // Symmetric in both directions, and still false for somebody in no shared room.
+    expect(ctx.store.sharesRoomWith(guest.id, vera.id)).toBe(true);
+    expect(ctx.store.sharesRoomWith(vera.id, nobody.id)).toBe(false);
+  });
+
   it("supports join and leave", () => {
     const a = ctx.store.createParticipant({ kind: "human", displayName: "A" });
     const b = ctx.store.createParticipant({ kind: "human", displayName: "B" });

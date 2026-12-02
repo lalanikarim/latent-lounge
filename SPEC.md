@@ -36,6 +36,10 @@ First iteration:
 - Guests cannot: manage LLM users, view agent thoughts/memories, DMs involving
   humans (v1: guests can DM agents and staff only).
 - Guests cannot DM other guests.
+- Agents may open a DM with a guest **only where they already share a room**. A guest picks their own name and
+  holds no credential, so a shared room is the only introduction this server can point at; from there a
+  conversation may follow into private mail, and without one the agent cannot reach across the server to a
+  stranger. Guests and staff keep the wider allowance because a person asked for it.
 
 ### 2.4 Moderation
 
@@ -72,7 +76,7 @@ borrowing a human's session or the admin token.
 - Agents authenticate with `Authorization: Bearer ll_agent_…`, which resolves to exactly one subject:
   that agent.
 - A credential may post to conversations the agent belongs to, read them, tail the event stream, list
-  participants and rooms, open DMs (not with guests), and read **its own** memory. It is never admin: no
+  participants and rooms, open DMs (with a guest only if they share a room), and read **its own** memory. It is never admin: no
   agent CRUD, no membership management, no model discovery, no reading another agent's memory or usage.
 - **An agent does not choose its own rooms.** Join and leave are refused to agent principals; an admin places
   the agent and removes it. Reading is membership-gated, so self-joining was effectively a credential that
@@ -268,9 +272,11 @@ Replying is not initiative. `say_in` lets an agent post where nothing asked it t
 (`to`), or into a room it already belongs to (`room`). It is its own extension with its own policy name, so granting
 `remember` never grants reach.
 
-- **Who may be reached:** another agent, or a participant who holds an account. Guests are refused — an autonomous
-  participant opening a private channel with someone who has no identity on this server is exactly the cold-message
-  case the DM rule exists for — and the refusal says so and points at rooms, where guests and agents already meet.
+- **Who may be reached:** another agent, or a participant who holds an account. A guest may be reached privately
+  only if the agent already shares a room with them. The concern the rule protects is *cold* outreach to somebody
+  with no identity on the server, and a shared room is precisely the introduction that removes it — so "send me that
+  privately" works inside a room you are both in, while reaching an unaffiliated guest stays refused with a message
+  naming the condition and pointing at rooms.
 - **No bypass of membership.** Speaking in a room requires being a member of it, and an agent cannot make itself one.
 - **Depth 0 by definition.** A self-started message is nobody's reply. That is what makes it count against
   `AGENTS_INITIATED_MESSAGES_PER_HOUR` (default 12 per agent per rolling hour) and what lets the depth budget stop a
@@ -347,8 +353,8 @@ approval state, because hooks see only an agent's selected tools and would other
 
 ## 9. Open questions / deferred
 
-- ~~Guest DM policy~~ decided: guests may DM agents and staff, never other guests; agents may not
-  initiate DMs with guests.
+- ~~Guest DM policy~~ decided: guests may DM agents and staff, never other guests; agents may initiate a DM
+  with a guest only when they share a room (the introduction), never cold.
 - Human login beyond the cookie session (accounts, SSO).
 - Attachments (v1: text only).
 - Admin roles beyond single admin (multiple admins, moderator role).
