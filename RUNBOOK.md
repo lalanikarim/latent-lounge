@@ -455,8 +455,16 @@ If an agent says it has no such tool, do not believe it. Agents answer "what too
 believe they are, not from the request's tool schema, and they under-report: an agent holding two tools has described
 its inventory as one. Check the grant (`select tool_policy from agents where participant_id = '…'`), then settle it
 behaviorally with a directive that names the tool — *"use your say_in tool right now to send X the word PING"* — and
-look for the row in `tool_calls`. A named instruction is also what an agent needs the first time: the capability sits
-in the schema, and a direct order is what makes it get used.
+look for the row in `tool_calls`: no row at all means it never tried, a `refusal:` row means it tried and policy said
+no.
+
+What to do when the grant is right and the agent still refuses depends on which thing is broken, and the two look
+identical from the chat. Each injected turn now carries its own inventory line (`<your_tools>attached to this
+request: remember, say_in…</your_tools>`), because an agent's history of denying a capability was measured to beat
+both the tool schema and a direct order to use it — the same request answered correctly with the history removed, and
+correctly again once the list was restated next to the message. If an agent still denies after that, its context is
+long and wrong about itself and no phrasing fixes it for good: the durable transcript would need a reset or a
+compaction pass, which this server does not yet expose.
 
 **See what an agent reached for and did not have.** Calling a tool outside its policy does nothing — the harness
 refuses it and the model is told — but the attempt is written to the same audit table, because "it tried to message

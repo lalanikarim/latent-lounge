@@ -19,7 +19,7 @@ import type { AgentTurn, ChatStore, Message } from "../store/index.ts";
 import type { MessageBus } from "../http/bus.ts";
 import { buildModelCatalog, providerIdFor } from "./models.ts";
 import { createMemoryManager, distillPrompt, type Distiller, type MemoryManager, type MemoryOptions } from "./memory.ts";
-import { createMemoryExtension, createFetchExtension, toolPolicyFor, type TurnContext } from "./tools.ts";
+import { createMemoryExtension, createFetchExtension, KNOWN_MODEL_TOOLS, toolPolicyFor, type TurnContext } from "./tools.ts";
 import { APPROVAL_SIGNAL, createApprovalGate } from "./approvals.ts";
 import { createRefusalAuditor } from "./audit.ts";
 import { createFetchTool, DEFAULT_FETCH_LIMITS, fetchNeedsApproval, type FetchLimits } from "./fetch.ts";
@@ -98,6 +98,14 @@ export function renderTurnPrompt(input: {
    */
   authority?: "participant" | "operator";
   /**
+   * Tools attached to this request, restated next to the message. The system prompt already says this and it is
+   * not enough: measured against one agent's own 78-turn context, the same tools array produced "say_in is not
+   * attached to me" — even when ordered by name to call it — while putting the list inside the injected turn made
+   * the identical request produce a correct call. Distance beats instruction; an agent's history of denying a
+   * capability is longer than any rule about it, so the inventory goes where the model is already looking.
+   */
+  toolNames?: readonly string[];
+  /**
    * Present when a moderator removed this message. The original text is not sent: removal means the
    * content is out of the conversation, and quietly feeding it to a model would put it back through the
    * only door that was just closed. The model is told plainly, so it neither speculates nor pretends the
@@ -129,7 +137,12 @@ ${payload}
   const frame = `<chat room="${escapePromptAttribute(input.roomName)}" id="${input.roomId}">
 ${inner}
 </chat>`;
-  return input.memoryBlock === "" ? frame : `${input.memoryBlock}\n\n${frame}`;
+  const framed = input.memoryBlock === "" ? frame : `${input.memoryBlock}\n\n${frame}`;
+  if (input.toolNames === undefined) return framed;
+  const names = input.toolNames;
+  const inventory = names.length === 0 ? "none" : names.join(", ");
+  const speakNote = names.includes(SPEAK_TOOL) ? " say_in reaches another participant's messages or a room you are in; an ordinary reply does not leave this conversation." : "";
+  return `${framed}\n<your_tools>attached to this request: ${inventory}.${speakNote} This list is the whole inventory — what you said in earlier turns about what you can do is not evidence either way.</your_tools>`;
 }
 
 /**
@@ -576,6 +589,8 @@ export async function createAgentRuntime(options: AgentRuntimeOptions): Promise<
         authorKind: trigger.authorKind,
         authority: trigger.authority,
         body: trigger.body,
+        // Ordered by the registry rather than by the policy array, so editing a policy cannot shuffle the line.
+        toolNames: KNOWN_MODEL_TOOLS.filter((name) => agentConfig.toolPolicy.includes(name)),
         ...(trigger.removal == null ? {} : { removedBy: trigger.removal.removedByName }),
         ...(trigger.attachments.length > 0 ? { attachments: trigger.attachments } : {}),
       });

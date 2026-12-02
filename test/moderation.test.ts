@@ -444,3 +444,39 @@ describe("agents and moderation", () => {
     expect(muted.status).toBe(403);
   });
 });
+
+describe("capability inventory in the injected turn", () => {
+  // Measured, not theorised: replayed through one agent's own 78-turn context, the tools array alone produced
+  // "say_in is still not attached to me" — even when ordered by name to call it. Restating the list inside the
+  // injected turn made the identical request produce a correct call. Distance beats instruction, so the inventory
+  // goes where the model is already looking.
+  const frame = async (toolNames?: readonly string[]) => {
+    const { renderTurnPrompt } = await import("../src/agent/runtime.ts");
+    return renderTurnPrompt({
+      memoryBlock: "",
+      roomName: "lobby",
+      roomId: "c1",
+      authorName: "Alice",
+      authorKind: "human",
+      body: "can you message Sable?",
+      ...(toolNames === undefined ? {} : { toolNames }),
+    });
+  };
+
+  it("states what is attached, including how the reach tool differs from a reply", async () => {
+    const prompt = await frame(["remember", "say_in"]);
+    expect(prompt).toContain("<your_tools>attached to this request: remember, say_in.");
+    expect(prompt).toContain("say_in reaches another participant");
+    expect(prompt).toContain("not evidence either way");
+  });
+
+  it("says plainly that nothing is attached, so a revoked tool is not assumed still there", async () => {
+    const prompt = await frame([]);
+    expect(prompt).toContain("attached to this request: none.");
+    expect(prompt).not.toContain("say_in reaches");
+  });
+
+  it("stays out of prompts that declare no inventory", async () => {
+    expect(await frame()).not.toContain("<your_tools>");
+  });
+});
